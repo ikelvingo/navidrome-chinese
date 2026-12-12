@@ -11,6 +11,21 @@
 docker pull ikelvingo/navidrome-chinese:latest
 ```
 
+## 构建
+
+编译参数已固化在 `scripts/build-image.sh`，无需在 `docker build` 命令行手动传 `--build-arg`：
+
+```bash
+# 本地构建，版本取当前 HEAD 合入的最高上游 v 标签
+bash scripts/build-image.sh --load
+
+# 指定版本并推送 0.65.0-cse 与 latest
+bash scripts/build-image.sh 0.65.0 --push
+```
+
+脚本固定使用 `GIT_TAG=v<version>-cse` 与 `GIT_SHA=中国特供<YYYYMMDD>`，Web 端版本显示为
+`<version>-cse (中国特供<YYYYMMDD>)`，镜像标签为 `ikelvingo/navidrome-chinese:<version>-cse`。
+
 -----
 
 >  [!IMPORTANT]

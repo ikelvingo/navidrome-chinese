@@ -3,7 +3,7 @@
 # Build the navidrome-chinese (CSE) Docker image with the project's branding convention.
 #
 # Convention (matches the historical builds):
-#   GIT_TAG = v<VERSION>:cse
+#   GIT_TAG = v<VERSION>-cse
 #   GIT_SHA = 中国特供<YYYYMMDD>
 #   tags    = ikelvingo/navidrome-chinese:<VERSION>-cse  (+ :latest)
 #
@@ -60,12 +60,15 @@ cd "$ROOT"
 [ -f Dockerfile ] || { echo "Dockerfile not found in $ROOT" >&2; exit 1; }
 
 if [ -z "$VERSION" ]; then
-  VERSION="$(git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || true)"
+  VERSION="$(git tag --merged HEAD --list 'v[0-9]*' --sort=-v:refname 2>/dev/null | head -1 | sed 's/^v//' || true)"
 fi
 [ -n "$VERSION" ] || { echo "Could not determine VERSION; pass it explicitly." >&2; exit 1; }
+# Accept both 0.65.0 and 0.65.0-cse so the CSE suffix is never duplicated.
+VERSION="${VERSION#v}"
+VERSION="${VERSION%-cse}"
 
 BUILD_DATE="$(date +%Y%m%d)"
-GIT_TAG="v${VERSION}:cse"
+GIT_TAG="v${VERSION}-cse"
 GIT_SHA="中国特供${BUILD_DATE}"
 
 TAGS=(--tag "${REPO}:${VERSION}-cse")
@@ -103,5 +106,5 @@ echo
 echo "==> Done: ${REPO}:${VERSION}-cse"
 if [ "$MODE" = "--load" ]; then
   echo "Verify: docker run --rm ${REPO}:${VERSION}-cse --version"
-  echo "Expect: ${VERSION}:cse (${GIT_SHA})"
+  echo "Expect: ${VERSION}-cse (${GIT_SHA})"
 fi
