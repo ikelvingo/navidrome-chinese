@@ -77,7 +77,7 @@ func runRefreshArtist() {
 
 	if artistID != "" {
 		// Get artist by ID
-		artist, err := ds.Artist(ctx).Get(artistID)
+		artist, err := ds.Artist().Get(ctx, artistID)
 		if err != nil {
 			log.Error("Artist not found", "id", artistID, err)
 			fmt.Printf("Error: Artist with ID '%s' not found\n", artistID)
@@ -86,7 +86,7 @@ func runRefreshArtist() {
 		artists = model.Artists{*artist}
 	} else {
 		// Search artist by name
-		artists, err = ds.Artist(ctx).GetAll(model.QueryOptions{
+		artists, err = ds.Artist().GetAll(ctx, model.QueryOptions{
 			Filters: Like{"artist.name": "%" + artistName + "%"},
 		})
 		if err != nil {
@@ -118,7 +118,7 @@ func runRefreshArtist() {
 
 		// Also refresh albums if requested
 		if refreshAlbums {
-			albums, err := ds.Album(ctx).GetAll(model.QueryOptions{
+			albums, err := ds.Album().GetAll(ctx, model.QueryOptions{
 				Filters: Eq{"album_artist_id": artist.ID},
 			})
 			if err != nil {
@@ -163,7 +163,7 @@ func clearArtistExternalInfo(ctx context.Context, ds model.DataStore, artist *mo
 		artist.ExternalUrl = ""
 	}
 
-	if err := ds.Artist(ctx).UpdateExternalInfo(artist); err != nil {
+	if err := ds.Artist().UpdateExternalInfo(ctx, artist); err != nil {
 		return err
 	}
 
@@ -194,7 +194,7 @@ func clearAlbumExternalInfo(ctx context.Context, ds model.DataStore, album *mode
 		album.ExternalUrl = ""
 	}
 
-	if err := ds.Album(ctx).UpdateExternalInfo(album); err != nil {
+	if err := ds.Album().UpdateExternalInfo(ctx, album); err != nil {
 		return err
 	}
 

@@ -3,6 +3,7 @@ package plugins
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"path/filepath"
@@ -49,7 +50,7 @@ type PluginMetricsRecorder interface {
 type Manager struct {
 	mu      sync.RWMutex
 	plugins map[string]*plugin
-	ctx     context.Context
+	ctx     context.Context //nolint:containedctx // manager lifecycle ctx, cancelled by Stop
 	cancel  context.CancelFunc
 	cache   wazero.CompilationCache
 	stopped atomic.Bool    // Set to true when Stop() is called
@@ -107,7 +108,7 @@ func (m *Manager) SetSubsonicRouter(router SubsonicRouter) {
 // 1. Sync plugins folder with DB (discover new, update changed, remove deleted)
 // 2. Load only enabled plugins from DB
 func (m *Manager) Start(ctx context.Context) error {
-	if !conf.Server.Plugins.Enabled {
+	if !conf.Server().Plugins.Enabled {
 		log.Debug(ctx, "Plugin system is disabled")
 		return nil
 	}
@@ -116,19 +117,19 @@ func (m *Manager) Start(ctx context.Context) error {
 		log.Fatal(ctx, "Plugin manager requires the SubsonicAPI router to be configured")
 	}
 
-	cacheDir := filepath.Join(conf.Server.CacheFolder.MustPath(), "plugins")
-	purgeCacheBySize(ctx, cacheDir, conf.Server.Plugins.CacheSize)
+	cacheDir := filepath.Join(conf.Server().CacheFolder.MustPath(), "plugins")
+	purgeCacheBySize(ctx, cacheDir, conf.Server().Plugins.CacheSize)
 
 	if err := m.initRuntime(ctx, cacheDir); err != nil {
 		return err
 	}
 
-	if conf.Server.Plugins.Folder.String() == "" {
+	if conf.Server().Plugins.Folder.String() == "" {
 		log.Debug(ctx, "No plugins folder configured")
 		return nil
 	}
 
-	folder := conf.Server.Plugins.Folder.MustPath()
+	folder := conf.Server().Plugins.Folder.MustPath()
 
 	log.Info(ctx, "Starting plugin manager", "folder", folder)
 
@@ -140,7 +141,7 @@ func (m *Manager) Start(ctx context.Context) error {
 
 	// Clear previous error states so plugins can be retried on restart
 	adminCtx := adminContext(ctx)
-	if err := m.ds.Plugin(adminCtx).ClearErrors(); err != nil {
+	if err := m.ds.Plugin().ClearErrors(adminCtx); err != nil {
 		log.Error(ctx, "Error clearing plugin errors", err)
 	}
 
@@ -157,7 +158,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	}
 
 	// Start file watcher if auto-reload is enabled
-	if conf.Server.Plugins.AutoReload {
+	if conf.Server().Plugins.AutoReload {
 		if err := m.startWatcher(); err != nil {
 			log.Error(ctx, "Failed to start plugin file watcher", err)
 			// Non-fatal - plugins are still loaded, just no auto-reload
@@ -169,9 +170,9 @@ func (m *Manager) Start(ctx context.Context) error {
 
 // initRuntime prepares the extism/wazero runtime that instantiating a plugin needs.
 func (m *Manager) initRuntime(ctx context.Context, cacheDir string) error {
-	pluginLogLevel := conf.Server.Plugins.LogLevel
+	pluginLogLevel := conf.Server().Plugins.LogLevel
 	if pluginLogLevel == "" {
-		pluginLogLevel = conf.Server.LogLevel
+		pluginLogLevel = conf.Server().LogLevel
 	}
 	extism.SetLogLevel(toExtismLogLevel(log.ParseLogLevel(pluginLogLevel)))
 
@@ -195,12 +196,12 @@ type transientLoad struct {
 // LoadPlugins loads the plugins named in only, so a CLI sees the agents a server would. Each is
 // instantiated, creating any KVStore, TaskQueue or Storage it declares; call Stop when done.
 func (m *Manager) LoadPlugins(ctx context.Context, only []string, runInit bool) error {
-	if !conf.Server.Plugins.Enabled || conf.Server.Plugins.Folder.String() == "" || len(only) == 0 {
+	if !conf.Server().Plugins.Enabled || conf.Server().Plugins.Folder.String() == "" || len(only) == 0 {
 		return nil
 	}
 	m.transient = &transientLoad{only: only, runInit: runInit}
 
-	cacheDir := filepath.Join(conf.Server.CacheFolder.MustPath(), "plugins")
+	cacheDir := filepath.Join(conf.Server().CacheFolder.MustPath(), "plugins")
 	if err := m.initRuntime(ctx, cacheDir); err != nil {
 		return err
 	}
@@ -210,8 +211,19 @@ func (m *Manager) LoadPlugins(ctx context.Context, only []string, runInit bool) 
 	return nil
 }
 
+// lifecycleCtx returns the ctx Stop cancels, for work that outlives the call that started it.
+// It falls back to context.Background() for a manager never started, as in CLI commands.
+func (m *Manager) lifecycleCtx() context.Context {
+	if m.ctx == nil {
+		return context.Background()
+	}
+	return m.ctx
+}
+
 // Stop shuts down the plugin manager and releases all resources.
-func (m *Manager) Stop() error {
+func (m *Manager) Stop(ctx context.Context) error {
+	ctx = context.WithoutCancel(ctx)
+
 	// Mark as stopped first to prevent new operations
 	m.stopped.Store(true)
 
@@ -234,11 +246,11 @@ func (m *Manager) Stop() error {
 	for name, plugin := range m.plugins {
 		err := plugin.Close()
 		if err != nil {
-			log.Error("Error during plugin cleanup", "plugin", name, err)
+			log.Error(ctx, "Error during plugin cleanup", "plugin", name, err)
 		}
 		if plugin.compiled != nil {
-			if err := plugin.compiled.Close(context.Background()); err != nil {
-				log.Error("Error closing plugin", "plugin", name, err)
+			if err := plugin.compiled.Close(ctx); err != nil {
+				log.Error(ctx, "Error closing plugin", "plugin", name, err)
 			}
 		}
 	}
@@ -246,8 +258,8 @@ func (m *Manager) Stop() error {
 
 	// Close compilation cache
 	if m.cache != nil {
-		if err := m.cache.Close(context.Background()); err != nil {
-			log.Error("Error closing wazero cache", err)
+		if err := m.cache.Close(ctx); err != nil {
+			log.Error(ctx, "Error closing wazero cache", err)
 		}
 		m.cache = nil
 	}
@@ -325,13 +337,13 @@ func (m *Manager) GetPluginInfo() map[string]PluginInfo {
 // Returns an error if the plugin is not found in DB or fails to load.
 func (m *Manager) EnablePlugin(ctx context.Context, id string) error {
 	if m.ds == nil {
-		return fmt.Errorf("datastore not configured")
+		return errors.New("datastore not configured")
 	}
 
 	adminCtx := adminContext(ctx)
-	repo := m.ds.Plugin(adminCtx)
+	repo := m.ds.Plugin()
 
-	plugin, err := repo.Get(id)
+	plugin, err := repo.Get(adminCtx, id)
 	if err != nil {
 		return fmt.Errorf("getting plugin from DB: %w", err)
 	}
@@ -350,7 +362,7 @@ func (m *Manager) EnablePlugin(ctx context.Context, id string) error {
 		// Store error and return
 		plugin.LastError = err.Error()
 		plugin.UpdatedAt = time.Now()
-		_ = repo.Put(plugin)
+		_ = repo.Put(adminCtx, plugin)
 		return fmt.Errorf("loading plugin: %w", err)
 	}
 
@@ -358,9 +370,9 @@ func (m *Manager) EnablePlugin(ctx context.Context, id string) error {
 	plugin.Enabled = true
 	plugin.LastError = ""
 	plugin.UpdatedAt = time.Now()
-	if err := repo.Put(plugin); err != nil {
+	if err := repo.Put(adminCtx, plugin); err != nil {
 		// Unload since we couldn't update DB
-		_ = m.unloadPlugin(id)
+		_ = m.unloadPlugin(ctx, id)
 		return fmt.Errorf("updating plugin in DB: %w", err)
 	}
 
@@ -373,13 +385,13 @@ func (m *Manager) EnablePlugin(ctx context.Context, id string) error {
 // Returns an error if the plugin is not found in DB.
 func (m *Manager) DisablePlugin(ctx context.Context, id string) error {
 	if m.ds == nil {
-		return fmt.Errorf("datastore not configured")
+		return errors.New("datastore not configured")
 	}
 
 	adminCtx := adminContext(ctx)
-	repo := m.ds.Plugin(adminCtx)
+	repo := m.ds.Plugin()
 
-	plugin, err := repo.Get(id)
+	plugin, err := repo.Get(adminCtx, id)
 	if err != nil {
 		return fmt.Errorf("getting plugin from DB: %w", err)
 	}
@@ -389,14 +401,14 @@ func (m *Manager) DisablePlugin(ctx context.Context, id string) error {
 	}
 
 	// Unload the plugin
-	if err := m.unloadPlugin(id); err != nil {
+	if err := m.unloadPlugin(ctx, id); err != nil {
 		log.Debug(ctx, "Plugin was not loaded", "plugin", id)
 	}
 
 	// Update DB
 	plugin.Enabled = false
 	plugin.UpdatedAt = time.Now()
-	if err := repo.Put(plugin); err != nil {
+	if err := repo.Put(adminCtx, plugin); err != nil {
 		return fmt.Errorf("updating plugin in DB: %w", err)
 	}
 
@@ -410,13 +422,13 @@ func (m *Manager) DisablePlugin(ctx context.Context, id string) error {
 // Returns nil if validation passes, or an error describing the validation failure.
 func (m *Manager) ValidatePluginConfig(ctx context.Context, id, configJSON string) error {
 	if m.ds == nil {
-		return fmt.Errorf("datastore not configured")
+		return errors.New("datastore not configured")
 	}
 
 	adminCtx := adminContext(ctx)
-	repo := m.ds.Plugin(adminCtx)
+	repo := m.ds.Plugin()
 
-	plugin, err := repo.Get(id)
+	plugin, err := repo.Get(adminCtx, id)
 	if err != nil {
 		return fmt.Errorf("getting plugin from DB: %w", err)
 	}
@@ -464,9 +476,9 @@ func (m *Manager) UpdatePluginLibraries(ctx context.Context, id, librariesJSON s
 // This synchronizes the database with the filesystem, discovering new plugins,
 // updating changed ones, and removing deleted ones.
 func (m *Manager) RescanPlugins(ctx context.Context) error {
-	folder := conf.Server.Plugins.Folder.String()
+	folder := conf.Server().Plugins.Folder.String()
 	if folder == "" {
-		return fmt.Errorf("plugins folder not configured")
+		return errors.New("plugins folder not configured")
 	}
 	log.Info(ctx, "Manual plugin rescan requested", "folder", folder)
 	return m.syncPlugins(ctx, folder)
@@ -478,13 +490,13 @@ func (m *Manager) RescanPlugins(ctx context.Context) error {
 // but no longer satisfied, the plugin will be disabled.
 func (m *Manager) updatePluginSettings(ctx context.Context, id string, updateFn func(*model.Plugin)) error {
 	if m.ds == nil {
-		return fmt.Errorf("datastore not configured")
+		return errors.New("datastore not configured")
 	}
 
 	adminCtx := adminContext(ctx)
-	repo := m.ds.Plugin(adminCtx)
+	repo := m.ds.Plugin()
 
-	plugin, err := repo.Get(id)
+	plugin, err := repo.Get(adminCtx, id)
 	if err != nil {
 		return fmt.Errorf("getting plugin from DB: %w", err)
 	}
@@ -514,11 +526,11 @@ func (m *Manager) updatePluginSettings(ctx context.Context, id string, updateFn 
 
 	if shouldDisable {
 		// Disable the plugin since permission is no longer satisfied
-		if err := m.unloadPlugin(id); err != nil {
+		if err := m.unloadPlugin(ctx, id); err != nil {
 			log.Debug(ctx, "Plugin was not loaded", "plugin", id)
 		}
 		plugin.Enabled = false
-		if err := repo.Put(plugin); err != nil {
+		if err := repo.Put(adminCtx, plugin); err != nil {
 			return fmt.Errorf("updating plugin in DB: %w", err)
 		}
 		log.Info(ctx, "Disabled plugin due to "+disableReason, "plugin", id)
@@ -526,19 +538,19 @@ func (m *Manager) updatePluginSettings(ctx context.Context, id string, updateFn 
 		return nil
 	}
 
-	if err := repo.Put(plugin); err != nil {
+	if err := repo.Put(adminCtx, plugin); err != nil {
 		return fmt.Errorf("updating plugin in DB: %w", err)
 	}
 
 	// Reload if enabled
 	if wasEnabled {
-		if err := m.unloadPlugin(id); err != nil {
+		if err := m.unloadPlugin(ctx, id); err != nil {
 			log.Debug(ctx, "Plugin was not loaded", "plugin", id)
 		}
 		if err := m.loadPluginWithConfig(plugin); err != nil {
 			plugin.LastError = err.Error()
 			plugin.Enabled = false
-			_ = repo.Put(plugin)
+			_ = repo.Put(adminCtx, plugin)
 			return fmt.Errorf("reloading plugin: %w", err)
 		}
 	}
@@ -550,7 +562,7 @@ func (m *Manager) updatePluginSettings(ctx context.Context, id string, updateFn 
 
 // unloadPlugin removes a plugin from the manager and closes its resources.
 // Returns an error if the plugin is not found.
-func (m *Manager) unloadPlugin(name string) error {
+func (m *Manager) unloadPlugin(ctx context.Context, name string) error {
 	m.mu.Lock()
 	plugin, ok := m.plugins[name]
 	if !ok {
@@ -563,22 +575,22 @@ func (m *Manager) unloadPlugin(name string) error {
 	// Run cleanup functions
 	err := plugin.Close()
 	if err != nil {
-		log.Error("Error during plugin cleanup", "plugin", name, err)
+		log.Error(ctx, "Error during plugin cleanup", "plugin", name, err)
 	}
 
 	// Close the compiled plugin outside the lock with a grace period
 	// to allow in-flight requests to complete
 	if plugin.compiled != nil {
 		// Use a brief timeout for cleanup
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		if err := plugin.compiled.Close(ctx); err != nil {
-			log.Error("Error closing plugin during unload", "plugin", name, err)
+		if err := plugin.compiled.Close(closeCtx); err != nil {
+			log.Error(ctx, "Error closing plugin during unload", "plugin", name, err)
 		}
 	}
 
 	runtime.GC()
-	log.Info(m.ctx, "Unloaded plugin", "plugin", name)
+	log.Info(ctx, "Unloaded plugin", "plugin", name)
 	return nil
 }
 
@@ -592,10 +604,10 @@ func (m *Manager) UnloadDisabledPlugins(ctx context.Context) {
 	}
 
 	adminCtx := adminContext(ctx)
-	repo := m.ds.Plugin(adminCtx)
+	repo := m.ds.Plugin()
 
 	// Get all disabled plugins from the database
-	plugins, err := repo.GetAll(model.QueryOptions{
+	plugins, err := repo.GetAll(adminCtx, model.QueryOptions{
 		Filters: squirrel.Eq{"enabled": false},
 	})
 	if err != nil {
@@ -611,7 +623,7 @@ func (m *Manager) UnloadDisabledPlugins(ctx context.Context) {
 		m.mu.RUnlock()
 
 		if loaded {
-			if err := m.unloadPlugin(p.ID); err != nil {
+			if err := m.unloadPlugin(ctx, p.ID); err != nil {
 				log.Warn(ctx, "Failed to unload disabled plugin", "plugin", p.ID, err)
 			} else {
 				unloaded = append(unloaded, p.ID)
@@ -638,14 +650,14 @@ func (m *Manager) checkPermissionGates(p *model.Plugin) error {
 	// Check users permission gate
 	if manifest.Permissions != nil && manifest.Permissions.Users != nil {
 		if !hasValidUsersConfig(p.Users, p.AllUsers) {
-			return fmt.Errorf("users permission requires configuration: select users or enable 'all users' access")
+			return errors.New("users permission requires configuration: select users or enable 'all users' access")
 		}
 	}
 
 	// Check library permission gate
 	if manifest.Permissions != nil && manifest.Permissions.Library != nil {
 		if !hasValidLibrariesConfig(p.Libraries, p.AllLibraries) {
-			return fmt.Errorf("library permission requires configuration: select libraries or enable 'all libraries' access")
+			return errors.New("library permission requires configuration: select libraries or enable 'all libraries' access")
 		}
 	}
 

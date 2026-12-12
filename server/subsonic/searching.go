@@ -4,9 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"reflect"
 	"strings"
-	"sync"
 	"time"
 
 	. "github.com/Masterminds/squirrel"
@@ -44,132 +42,39 @@ func (api *Router) getSearchParams(r *http.Request) (*searchParams, error) {
 	return sp, nil
 }
 
-type searchFunc[T any] func(q string, options ...model.QueryOptions) (T, error)
+type searchFunc[T any] func(ctx context.Context, q string, options ...model.QueryOptions) (T, error)
 
-func callSearch[T any](ctx context.Context, s searchFunc[T], q string, options model.QueryOptions, result *T) func() error {
-	return func() error {
-		if options.Max == 0 {
+// searchWithVariants searches every query variant in parallel and merges the
+// results in query order, so a Chinese query returns one stable result set.
+func searchWithVariants[T any](
+	ctx context.Context,
+	searchFn searchFunc[T],
+	queries []string,
+	options model.QueryOptions,
+	merge func([]T) T,
+) T {
+	if options.Max == 0 {
+		var zero T
+		return zero
+	}
+
+	results := make([]T, len(queries))
+	g, gctx := errgroup.WithContext(ctx)
+	for i, query := range queries {
+		g.Go(func() error {
+			start := time.Now()
+			result, err := searchFn(gctx, query, options)
+			if err != nil {
+				log.Error(ctx, "Error searching variant", "query", query, "elapsed", time.Since(start), err)
+				return nil
+			}
+			results[i] = result
+			log.Trace(ctx, "Search variant completed", "query", query, "elapsed", time.Since(start))
 			return nil
-		}
-		typ := strings.TrimPrefix(reflect.TypeOf(*result).String(), "model.")
-		var err error
-		start := time.Now()
-		*result, err = s(q, options)
-		if err != nil {
-			log.Error(ctx, "Error searching "+typ, "query", q, "elapsed", time.Since(start), err)
-		} else {
-			log.Trace(ctx, "Search for "+typ+" completed", "query", q, "elapsed", time.Since(start))
-		}
-		return nil
+		})
 	}
-}
-
-// searchMediaFilesWithVariants 使用多个查询变体搜索MediaFiles，用于中英文繁简体统一搜索
-func searchMediaFilesWithVariants(
-	ctx context.Context,
-	searchFn func(q string, options ...model.QueryOptions) (model.MediaFiles, error),
-	queries []string,
-	options model.QueryOptions,
-) model.MediaFiles {
-	if len(queries) == 1 {
-		result, _ := searchFn(queries[0], options)
-		return result
-	}
-
-	var results []model.MediaFiles
-	var mu sync.Mutex
-
-	g, _ := errgroup.WithContext(ctx)
-	for _, q := range queries {
-		g.Go(func(query string) func() error {
-			return func() error {
-				log.Debug(ctx, "Searching MediaFiles with variant", "query", query)
-				result, err := searchFn(query, options)
-				if err == nil {
-					mu.Lock()
-					results = append(results, result)
-					mu.Unlock()
-					log.Debug(ctx, "MediaFiles search variant completed", "query", query, "count", len(result))
-				} else {
-					log.Error(ctx, "MediaFiles search variant failed", "query", query, err)
-				}
-				return nil
-			}
-		}(q))
-	}
-	g.Wait()
-
-	merged := mergeMediaFiles(results)
-	log.Debug(ctx, "MediaFiles merged results", "totalVariants", len(results), "mergedCount", len(merged))
-	return merged
-}
-
-// searchAlbumsWithVariants 使用多个查询变体搜索Albums，用于中英文繁简体统一搜索
-func searchAlbumsWithVariants(
-	ctx context.Context,
-	searchFn func(q string, options ...model.QueryOptions) (model.Albums, error),
-	queries []string,
-	options model.QueryOptions,
-) model.Albums {
-	if len(queries) == 1 {
-		result, _ := searchFn(queries[0], options)
-		return result
-	}
-
-	var results []model.Albums
-	var mu sync.Mutex
-
-	g, _ := errgroup.WithContext(ctx)
-	for _, q := range queries {
-		g.Go(func(query string) func() error {
-			return func() error {
-				result, err := searchFn(query, options)
-				if err == nil {
-					mu.Lock()
-					results = append(results, result)
-					mu.Unlock()
-				}
-				return nil
-			}
-		}(q))
-	}
-	g.Wait()
-
-	return mergeAlbums(results)
-}
-
-// searchArtistsWithVariants 使用多个查询变体搜索Artists，用于中英文繁简体统一搜索
-func searchArtistsWithVariants(
-	ctx context.Context,
-	searchFn func(q string, options ...model.QueryOptions) (model.Artists, error),
-	queries []string,
-	options model.QueryOptions,
-) model.Artists {
-	if len(queries) == 1 {
-		result, _ := searchFn(queries[0], options)
-		return result
-	}
-
-	var results []model.Artists
-	var mu sync.Mutex
-
-	g, _ := errgroup.WithContext(ctx)
-	for _, q := range queries {
-		g.Go(func(query string) func() error {
-			return func() error {
-				result, err := searchFn(query, options)
-				if err == nil {
-					mu.Lock()
-					results = append(results, result)
-					mu.Unlock()
-				}
-				return nil
-			}
-		}(q))
-	}
-	g.Wait()
-
-	return mergeArtists(results)
+	_ = g.Wait()
+	return merge(results)
 }
 
 func mergeMediaFiles(results []model.MediaFiles) model.MediaFiles {
@@ -258,15 +163,15 @@ func (api *Router) searchAll(ctx context.Context, sp *searchParams, musicFolderI
 	// Run searches in parallel with variants support
 	g, ctx := errgroup.WithContext(ctx)
 	g.Go(func() error {
-		mediaFiles = searchMediaFilesWithVariants(ctx, api.ds.MediaFile(ctx).Search, queries, songOpts)
+		mediaFiles = searchWithVariants(ctx, api.ds.MediaFile().Search, queries, songOpts, mergeMediaFiles)
 		return nil
 	})
 	g.Go(func() error {
-		albums = searchAlbumsWithVariants(ctx, api.ds.Album(ctx).Search, queries, albumOpts)
+		albums = searchWithVariants(ctx, api.ds.Album().Search, queries, albumOpts, mergeAlbums)
 		return nil
 	})
 	g.Go(func() error {
-		artists = searchArtistsWithVariants(ctx, api.ds.Artist(ctx).Search, queries, artistOpts)
+		artists = searchWithVariants(ctx, api.ds.Artist().Search, queries, artistOpts, mergeArtists)
 		return nil
 	})
 	err := g.Wait()
@@ -303,7 +208,7 @@ func (api *Router) Search2(r *http.Request) (*responses.Subsonic, error) {
 			CoverArt:   coverArtOrEmpty(artist.CoverArtID(), artist.ImageAbsent),
 		}
 		if !artist.ImageAbsent {
-			a.ArtistImageUrl = publicurl.ImageURL(r.Context(), artist.CoverArtID(), 600)
+			a.ArtistImageUrl = publicurl.ImageURL(ctx, artist.CoverArtID(), 600)
 		}
 		if artist.Starred {
 			a.Starred = artist.StarredAt
