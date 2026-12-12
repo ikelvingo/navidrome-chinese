@@ -46,7 +46,7 @@ type searchFunc[T any] func(ctx context.Context, q string, options ...model.Quer
 
 // searchWithVariants searches every query variant in parallel and merges the
 // results in query order, so a Chinese query returns one stable result set.
-func searchWithVariants[T any](
+func searchWithVariants[T ~[]E, E any](
 	ctx context.Context,
 	searchFn searchFunc[T],
 	queries []string,
@@ -57,13 +57,28 @@ func searchWithVariants[T any](
 		var zero T
 		return zero
 	}
+	if len(queries) == 1 {
+		result, err := searchFn(ctx, queries[0], options)
+		if err != nil {
+			log.Error(ctx, "Error searching", "query", queries[0], err)
+		}
+		return result
+	}
+
+	// Each variant must return its full prefix so the merged page can be sliced
+	// at the caller's offset; applying the offset per variant would page each
+	// variant independently and return the wrong window.
+	offset := max(options.Offset, 0)
+	fetchOptions := options
+	fetchOptions.Offset = 0
+	fetchOptions.Max = offset + options.Max
 
 	results := make([]T, len(queries))
 	g, gctx := errgroup.WithContext(ctx)
 	for i, query := range queries {
 		g.Go(func() error {
 			start := time.Now()
-			result, err := searchFn(gctx, query, options)
+			result, err := searchFn(gctx, query, fetchOptions)
 			if err != nil {
 				log.Error(ctx, "Error searching variant", "query", query, "elapsed", time.Since(start), err)
 				return nil
@@ -74,7 +89,21 @@ func searchWithVariants[T any](
 		})
 	}
 	_ = g.Wait()
-	return merge(results)
+	return slicePage(merge(results), offset, options.Max)
+}
+
+func slicePage[T ~[]E, E any](items T, offset, limit int) T {
+	if limit <= 0 || offset >= len(items) {
+		return items[:0]
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	end := offset + limit
+	if end > len(items) {
+		end = len(items)
+	}
+	return items[offset:end]
 }
 
 func mergeMediaFiles(results []model.MediaFiles) model.MediaFiles {
