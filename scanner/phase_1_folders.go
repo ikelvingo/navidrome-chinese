@@ -12,12 +12,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Masterminds/squirrel"
 	ppl "github.com/google/go-pipeline/pkg/pipeline"
 	"github.com/navidrome/navidrome/conf"
 	"github.com/navidrome/navidrome/consts"
 	"github.com/navidrome/navidrome/core/lyrics"
 	"github.com/navidrome/navidrome/core/storage"
+	"github.com/navidrome/navidrome/db/sqlb"
 	"github.com/navidrome/navidrome/log"
 	"github.com/navidrome/navidrome/model"
 	"github.com/navidrome/navidrome/model/metadata"
@@ -55,7 +55,7 @@ func createPhaseFolders(ctx context.Context, state *scanState, ds model.DataStor
 type scanJob struct {
 	lib              model.Library
 	fs               storage.MusicFS
-	lastUpdates      map[string]model.FolderUpdateInfo // Holds last update info for all (DB) folders in this library
+	lastUpdates      map[string]model.FolderUpdateInfo // Update info of the DB folders in scope that the walk did not find yet
 	targetFolders    []string                          // Specific folders to scan (including all descendants)
 	prevAlbumPIDConf string                            // Album PID spec of the last finished scan, only when it differs from the current one
 	lyricsSuffixes   []string
@@ -158,7 +158,7 @@ func (p *phaseFolders) description() string {
 
 func (p *phaseFolders) producer() ppl.Producer[*folderEntry] {
 	return ppl.NewProducer(func(put func(entry *folderEntry)) error {
-		// TODO Parallelize multiple job when we have multiple libraries
+		// TODO Walk the libraries in parallel
 		var total int64
 		var totalChanged int64
 		for _, job := range p.jobs {
@@ -232,7 +232,7 @@ func (p *phaseFolders) processFolder(entry *folderEntry) (*folderEntry, error) {
 
 	// Load children mediafiles from DB
 	cursor, err := p.ds.MediaFile().GetCursor(p.ctx, model.QueryOptions{
-		Filters: squirrel.And{squirrel.Eq{"folder_id": entry.id}},
+		Filters: sqlb.And{sqlb.Eq{"folder_id": entry.id}},
 	})
 	if err != nil {
 		log.Error(p.ctx, "Scanner: Error loading mediafiles from DB", "folder", entry.path, err)
@@ -262,7 +262,7 @@ func (p *phaseFolders) processFolder(entry *folderEntry) (*folderEntry, error) {
 				p.state.sendWarning(fmt.Sprintf("Error getting file info for %s/%s: %v", entry.path, af.Name(), err))
 				return entry, nil
 			}
-			if info.ModTime().After(dbTrack.UpdatedAt) || dbTrack.Missing {
+			if storedTime(info.ModTime()).After(storedTime(dbTrack.UpdatedAt)) || dbTrack.Missing {
 				filesToImport[fullPath] = dbTrack
 			}
 		}
@@ -438,24 +438,21 @@ func (p *phaseFolders) persistFolder(ctx context.Context, tx model.DataStore, en
 
 	// A re-imported track returns to unresolved so new embedded art is picked up lazily.
 	if len(entry.tracks) > 0 {
-		trackIDs := slice.Map(entry.tracks, func(t model.MediaFile) string { return t.ID })
-		if err := tx.Artwork().DeleteForItems(ctx, model.KindMediaFileArtwork, trackIDs); err != nil {
-			log.Warn(ctx, "Scanner: could not invalidate media_file artwork", err)
-		}
-		// Restart a queued track so an in-flight worker's stale result cannot delete the row.
-		if err := tx.ArtworkQueue().RestartIfQueued(ctx, model.KindMediaFileArtwork, trackIDs...); err != nil {
-			log.Warn(ctx, "Scanner: could not restart queued media_file artwork", err)
-		}
+		invalidateTrackArtwork(ctx, tx, slice.Map(entry.tracks, func(t model.MediaFile) string { return t.ID })...)
 	}
 
-	// Mark all missing tracks as not available
-	if len(entry.missingTracks) > 0 {
-		err = mfRepo.MarkMissing(ctx, true, entry.missingTracks...)
+	// Mark the tracks that went missing in this scan as not available. Tracks marked in an earlier
+	// scan are left alone, so a rescan keeps the time they disappeared.
+	if newlyMissing := entry.newlyMissingTracks(); len(newlyMissing) > 0 {
+		err = mfRepo.MarkMissing(ctx, true, newlyMissing...)
 		if err != nil {
 			return fmt.Errorf("marking missing tracks: %w", err)
 		}
+	}
 
-		// Touch all albums that have missing tracks, so they get refreshed in later phases
+	if len(entry.missingTracks) > 0 {
+		// Touch all albums that have missing tracks, so they get refreshed in later phases. This includes
+		// tracks that were already missing: their album may have lost its remaining tracks in this scan.
 		groupedMissingTracks := slice.ToMap(entry.missingTracks, func(mf *model.MediaFile) (string, struct{}) {
 			return mf.AlbumID, struct{}{}
 		})
@@ -479,6 +476,17 @@ func (p *phaseFolders) persistFolder(ctx context.Context, tx model.DataStore, en
 		}
 	}
 	return nil
+}
+
+// invalidateTrackArtwork returns tracks to unresolved. A queued track is restarted in the same
+// transaction, so an in-flight worker's stale result cannot delete its queue row.
+func invalidateTrackArtwork(ctx context.Context, tx model.DataStore, trackIDs ...string) {
+	if err := tx.Artwork().DeleteForItems(ctx, model.KindMediaFileArtwork, trackIDs); err != nil {
+		log.Warn(ctx, "Scanner: could not invalidate media_file artwork", err)
+	}
+	if err := tx.ArtworkQueue().RestartIfQueued(ctx, model.KindMediaFileArtwork, trackIDs...); err != nil {
+		log.Warn(ctx, "Scanner: could not restart queued media_file artwork", err)
+	}
 }
 
 // persistAlbum persists the given album to the database, and reassigns annotations from the previous album ID
@@ -519,7 +527,7 @@ func (p *phaseFolders) logFolder(entry *folderEntry) (*folderEntry, error) {
 	}
 	logCall(p.ctx, "Scanner: Completed processing folder",
 		"audioCount", len(entry.audioFiles), "imageCount", len(entry.imageFiles), "plsCount", len(entry.playlistFiles),
-		"elapsed", entry.elapsed.Elapsed(), "tracksMissing", len(entry.missingTracks),
+		"elapsed", entry.elapsed.Elapsed(), "tracksMissing", len(entry.newlyMissingTracks()),
 		"tracksImported", len(entry.tracks), "library", entry.job.lib.Name, consts.Zwsp+"folder", entry.path)
 	return entry, nil
 }
@@ -533,7 +541,7 @@ func (p *phaseFolders) finalize(err error) error {
 	}
 	return p.ds.WithTxRetry(p.ctx, func(ctx context.Context, tx model.DataStore) error {
 		for _, job := range p.jobs {
-			// Mark all folders that were not updated as missing
+			// The folders left in lastUpdates were not found by the walk, so mark them as missing
 			if len(job.lastUpdates) == 0 {
 				continue
 			}

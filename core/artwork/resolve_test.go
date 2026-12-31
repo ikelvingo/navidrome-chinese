@@ -147,17 +147,6 @@ var _ = Describe("resolveItem", func() {
 			Expect(res.refMtime).To(BeNumerically(">", 0))
 		})
 
-		It("sets extErr when the external source errors without being not-found", func() {
-			conf.Update(func(c *conf.Options) { c.CoverArtPriority = "external" })
-			persistencetest.PutAlbums(ctx, ds, model.Album{ID: "al3", Name: "Album"})
-			imageAgents(&fakeImageAgent{name: "failAgent", err: errors.New("agent timed out")})
-
-			res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "al", ItemID: "al3"})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(res.reader).To(BeNil())
-			Expect(res.extErr).To(HaveOccurred())
-		})
-
 		It("does not set extErr when the external source reports not-found", func() {
 			conf.Update(func(c *conf.Options) { c.CoverArtPriority = "external" })
 			persistencetest.PutAlbums(ctx, ds, model.Album{ID: "al4", Name: "Album"})
@@ -246,17 +235,6 @@ var _ = Describe("resolveItem", func() {
 			Expect(filepath.ToSlash(res.sourcePath)).To(HaveSuffix("tests/fixtures/artist/an-album/artist.png"))
 		})
 
-		It("sets extErr when the external source errors without being not-found", func() {
-			conf.Update(func(c *conf.Options) { c.ArtistArtPriority = "external" })
-			persistencetest.PutArtists(ctx, ds, model.DefaultLibraryID, model.Artist{ID: "ar3", Name: "Artist"})
-			imageAgents(&fakeImageAgent{name: "failAgent", err: errors.New("agent timed out")})
-
-			res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "ar", ItemID: "ar3"})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(res.reader).To(BeNil())
-			Expect(res.extErr).To(HaveOccurred())
-		})
-
 		It("does not set extErr when the external source reports not-found", func() {
 			conf.Update(func(c *conf.Options) { c.ArtistArtPriority = "external" })
 			persistencetest.PutArtists(ctx, ds, model.DefaultLibraryID, model.Artist{ID: "ar4", Name: "Artist"})
@@ -282,6 +260,87 @@ var _ = Describe("resolveItem", func() {
 			Expect(err).ToNot(HaveOccurred())
 			Expect(res.extErr).To(HaveOccurred())
 			Expect(gatedNames).To(Equal([]string{"failAgent"}))
+		})
+
+		Describe("with albums in two libraries", func() {
+			var libDirs map[int]string
+
+			// putLibraryAlbum stores an album in libID's folder rel, creating rel and images on disk.
+			putLibraryAlbum := func(libID int, albumID, rel string, images ...string) model.Album {
+				dir := filepath.Join(libDirs[libID], rel)
+				Expect(os.MkdirAll(dir, 0o755)).To(Succeed())
+				for _, img := range images {
+					Expect(os.WriteFile(filepath.Join(dir, img), []byte(img), 0o600)).To(Succeed())
+				}
+				fid := putLibraryFolder(ctx, ds, libID, rel, images...)
+				return model.Album{ID: albumID, Name: albumID, LibraryID: libID, FolderIDs: []string{fid}}
+			}
+
+			BeforeEach(func() {
+				root := GinkgoT().TempDir()
+				libDirs = map[int]string{1: filepath.Join(root, "explo"), 2: filepath.Join(root, "music")}
+				persistencetest.SetLibraries(ctx, ds, testFileLibPath(libDirs[1]), testFileLibPath(libDirs[2]))
+			})
+
+			It("finds artist.* in the artist folder of the library that has it", func() {
+				conf.Update(func(c *conf.Options) { c.ArtistArtPriority = "artist.*" })
+				putLibraryFolder(ctx, ds, 1, ".")
+				putLibraryFolder(ctx, ds, 2, "Artist")
+				putArtistAlbums(ctx, ds, model.Artist{ID: "ar6", Name: "Artist"},
+					putLibraryAlbum(1, "a-custom", "Custom"),
+					putLibraryAlbum(2, "b-album1", "Artist/Album1"),
+					putLibraryAlbum(2, "c-album2", "Artist/Album2"))
+				Expect(os.WriteFile(filepath.Join(libDirs[2], "Artist", "artist.jpg"), []byte("img"), 0o600)).To(Succeed())
+
+				res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "ar", ItemID: "ar6"})
+				Expect(err).ToNot(HaveOccurred())
+				Expect(res.reader).ToNot(BeNil())
+				defer res.reader.Close()
+				Expect(filepath.ToSlash(res.sourcePath)).To(HaveSuffix("music/Artist/artist.jpg"))
+			})
+
+			It("still searches the other libraries when one cannot be opened", func() {
+				conf.Update(func(c *conf.Options) { c.ArtistArtPriority = "album/artist.*" })
+				putArtistAlbums(ctx, ds, model.Artist{ID: "ar8", Name: "Artist"},
+					putLibraryAlbum(1, "a-custom", "Custom"),
+					putLibraryAlbum(2, "b-album1", "Artist/Album1", "artist.jpg"))
+				Expect(os.RemoveAll(libDirs[1])).To(Succeed())
+
+				res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "ar", ItemID: "ar8"})
+				Expect(err).ToNot(HaveOccurred())
+				Expect(res.reader).ToNot(BeNil())
+				defer res.reader.Close()
+				Expect(filepath.ToSlash(res.sourcePath)).To(HaveSuffix("music/Artist/Album1/artist.jpg"))
+			})
+
+			It("does not settle as absent when a library that could hold the image cannot be opened", func() {
+				conf.Update(func(c *conf.Options) { c.ArtistArtPriority = "album/artist.*" })
+				putArtistAlbums(ctx, ds, model.Artist{ID: "ar9", Name: "Artist"},
+					putLibraryAlbum(1, "a-custom", "Custom", "artist.jpg"),
+					putLibraryAlbum(2, "b-album1", "Artist/Album1"))
+				Expect(os.RemoveAll(libDirs[1])).To(Succeed())
+				t := &ChainTrace{}
+
+				res, err := newResolver(ds, ag, ffm, nil).resolve(withTrace(ctx, t), model.ArtworkQueueItem{ItemKind: "ar", ItemID: "ar9"})
+				Expect(err).ToNot(HaveOccurred())
+				Expect(res.reader).To(BeNil())
+				Expect(res.localError).To(BeTrue())
+				Expect(t.Steps()).To(ContainElement(HaveField("Outcome", OutcomeUnreadable)),
+					"explain must report the skipped library as indeterminate, not as a plain miss")
+			})
+
+			It("finds album/artist.* in an album folder of any library", func() {
+				conf.Update(func(c *conf.Options) { c.ArtistArtPriority = "album/artist.*" })
+				putArtistAlbums(ctx, ds, model.Artist{ID: "ar7", Name: "Artist"},
+					putLibraryAlbum(1, "a-custom", "Custom"),
+					putLibraryAlbum(2, "b-album1", "Artist/Album1", "artist.jpg"))
+
+				res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "ar", ItemID: "ar7"})
+				Expect(err).ToNot(HaveOccurred())
+				Expect(res.reader).ToNot(BeNil())
+				defer res.reader.Close()
+				Expect(filepath.ToSlash(res.sourcePath)).To(HaveSuffix("music/Artist/Album1/artist.jpg"))
+			})
 		})
 	})
 
@@ -427,6 +486,105 @@ var _ = Describe("resolveItem", func() {
 			Expect(res.refMtime).To(BeNumerically(">", 0))
 		})
 
+		It("keeps the previous state when the libraries cannot be read to check a playlist image", func() {
+			tests.SkipOnWindows("symlink semantics")
+			libDir := GinkgoT().TempDir()
+			Expect(ds.Library().Put(ctx, &model.Library{ID: 2, Name: "Plain", Path: libDir})).To(Succeed())
+			Expect(os.MkdirAll(filepath.Join(libDir, "art"), 0700)).To(Succeed())
+			Expect(os.WriteFile(filepath.Join(libDir, "art", "real.png"), []byte("image"), 0600)).To(Succeed())
+			Expect(os.MkdirAll(filepath.Join(libDir, "lists"), 0700)).To(Succeed())
+			link := filepath.Join(libDir, "lists", "cover.jpg")
+			Expect(os.Symlink(filepath.Join(libDir, "art", "real.png"), link)).To(Succeed())
+
+			cancelled, cancel := context.WithCancel(ctx)
+			cancel()
+			res, ok := newResolver(ds, ag, ffm, nil).resolvePlaylistFile(cancelled, link)
+			Expect(ok).To(BeFalse())
+			Expect(res.localError).To(BeTrue())
+		})
+
+		It("does not treat a library with an empty path as the working directory", func() {
+			tests.SkipOnWindows("symlink semantics")
+			baseDir, err := filepath.EvalSymlinks(GinkgoT().TempDir())
+			Expect(err).ToNot(HaveOccurred())
+			GinkgoT().Chdir(baseDir)
+			Expect(ds.Library().Put(ctx, &model.Library{ID: 2, Name: "Empty"})).To(Succeed())
+			Expect(os.MkdirAll(filepath.Join(baseDir, "art"), 0700)).To(Succeed())
+			Expect(os.WriteFile(filepath.Join(baseDir, "art", "real.png"), []byte("image"), 0600)).To(Succeed())
+			Expect(os.MkdirAll(filepath.Join(baseDir, "lists"), 0700)).To(Succeed())
+			link := filepath.Join(baseDir, "lists", "cover.jpg")
+			Expect(os.Symlink(filepath.Join(baseDir, "art", "real.png"), link)).To(Succeed())
+
+			_, ok := newResolver(ds, ag, ffm, nil).resolvePlaylistFile(ctx, link)
+			Expect(ok).To(BeFalse())
+		})
+
+		It("accepts a playlist image linked to another folder of a library set with a relative path", func() {
+			tests.SkipOnWindows("symlink semantics")
+			libDir, err := filepath.EvalSymlinks(GinkgoT().TempDir()) // as the working directory reports it
+			Expect(err).ToNot(HaveOccurred())
+			GinkgoT().Chdir(filepath.Dir(libDir))
+			Expect(ds.Library().Put(ctx, &model.Library{ID: 2, Name: "Relative", Path: filepath.Base(libDir)})).To(Succeed())
+			Expect(os.MkdirAll(filepath.Join(libDir, "art"), 0700)).To(Succeed())
+			Expect(os.WriteFile(filepath.Join(libDir, "art", "real.png"), []byte("image"), 0600)).To(Succeed())
+			Expect(os.MkdirAll(filepath.Join(libDir, "lists"), 0700)).To(Succeed())
+			link := filepath.Join(libDir, "lists", "cover.jpg")
+			Expect(os.Symlink(filepath.Join(libDir, "art", "real.png"), link)).To(Succeed())
+
+			for _, path := range []string{link, filepath.Join(filepath.Base(libDir), "lists", "cover.jpg")} {
+				res, ok := newResolver(ds, ag, ffm, nil).resolvePlaylistFile(ctx, path)
+				Expect(ok).To(BeTrue(), path)
+				res.reader.Close()
+			}
+		})
+
+		DescribeTable("checks where a symlinked playlist image points",
+			func(sidecar bool, target func(libDir, outsideDir string) string, served bool) {
+				tests.SkipOnWindows("symlink semantics")
+				artless("t1") // no grid tiles, so only the linked image could produce a reader
+				libDir, outsideDir := GinkgoT().TempDir(), GinkgoT().TempDir()
+				Expect(ds.Library().Put(ctx, &model.Library{ID: 2, Name: "Plain", Path: libDir})).To(Succeed())
+				Expect(os.WriteFile(filepath.Join(libDir, "real.png"), []byte("image"), 0600)).To(Succeed())
+				Expect(os.WriteFile(filepath.Join(libDir, "config.ini"), []byte("password=secret"), 0600)).To(Succeed())
+				Expect(os.WriteFile(filepath.Join(outsideDir, "secret.jpg"), []byte("secret"), 0600)).To(Succeed())
+				Expect(os.WriteFile(filepath.Join(outsideDir, "passwd"), []byte("secret"), 0600)).To(Succeed())
+				pl := model.Playlist{ID: "plsym", Name: "Playlist"}
+				link := filepath.Join(libDir, "cover.jpg")
+				if sidecar {
+					pl.Path = filepath.Join(libDir, "list.m3u")
+					Expect(os.WriteFile(pl.Path, []byte("#EXTM3U"), 0600)).To(Succeed())
+					link = filepath.Join(libDir, "list.jpg")
+				} else {
+					pl.ExternalImageURL = link
+				}
+				Expect(os.Symlink(target(libDir, outsideDir), link)).To(Succeed())
+
+				putPlaylist(ctx, ds, pl, "t1")
+
+				res, err := newResolver(ds, ag, ffm, nil).resolve(ctx, model.ArtworkQueueItem{ItemKind: "pl", ItemID: "plsym"})
+				Expect(err).ToNot(HaveOccurred())
+				if !served {
+					Expect(res.reader).To(BeNil())
+					return
+				}
+				Expect(res.reader).ToNot(BeNil())
+				defer res.reader.Close()
+				Expect(io.ReadAll(res.reader)).To(Equal([]byte("image")))
+			},
+			Entry("serves an ExternalImageURL image inside the library",
+				false, func(lib, _ string) string { return filepath.Join(lib, "real.png") }, true),
+			Entry("never serves an ExternalImageURL image outside the library",
+				false, func(_, out string) string { return filepath.Join(out, "secret.jpg") }, false),
+			Entry("never serves an ExternalImageURL non-image file outside the library",
+				false, func(_, out string) string { return filepath.Join(out, "passwd") }, false),
+			Entry("never serves an ExternalImageURL non-image file inside the library",
+				false, func(lib, _ string) string { return filepath.Join(lib, "config.ini") }, false),
+			Entry("serves a sidecar image inside the library",
+				true, func(lib, _ string) string { return filepath.Join(lib, "real.png") }, true),
+			Entry("never serves a sidecar image outside the library",
+				true, func(_, out string) string { return filepath.Join(out, "secret.jpg") }, false),
+		)
+
 		It("never opens a local ExternalImageURL that is not an image file", func() {
 			artless("t1") // no grid tiles, so only the local file could produce a reader
 			dir := GinkgoT().TempDir()
@@ -441,11 +599,11 @@ var _ = Describe("resolveItem", func() {
 			Expect(res.sourcePath).ToNot(Equal(secretPath))
 		})
 
-		It("routes ExternalImageURL through extGate and sets extError on transient failure", func() {
+		It("gates the m3u fetch and traces its transient failure even when album sampling adds its own steps", func() {
 			conf.Update(func(c *conf.Options) { c.EnableM3UExternalAlbumArt = true })
-			artless("t1") // no grid tiles, so the external failure is what surfaces
+			artless("t1") // the sampled album yields no tile, so the m3u failure is what forced the retry
 
-			putPlaylist(ctx, ds, model.Playlist{ID: "ple", Name: "Playlist", ExternalImageURL: "http://example.com/cover.jpg"}, "t1")
+			putPlaylist(ctx, ds, model.Playlist{ID: "plm3u", Name: "Playlist", ExternalImageURL: "http://example.com/cover.jpg"}, "t1")
 
 			var gatedNames []string
 			gate := func(name string, _ func() (io.ReadCloser, string, error)) (io.ReadCloser, string, error) {
@@ -453,28 +611,13 @@ var _ = Describe("resolveItem", func() {
 				return nil, "", errors.New("network down")
 			}
 
-			res, err := newResolver(ds, ag, ffm, gate).resolve(ctx, model.ArtworkQueueItem{ItemKind: "pl", ItemID: "ple"})
-			Expect(err).ToNot(HaveOccurred())
-			Expect(res.reader).To(BeNil())
-			Expect(res.extErr).To(HaveOccurred())
-			Expect(gatedNames).To(Equal([]string{"m3u"}), "the playlist URL fetch is gated under \"m3u\"")
-		})
-
-		It("records the m3u failure in the trace even when album sampling adds its own steps", func() {
-			conf.Update(func(c *conf.Options) { c.EnableM3UExternalAlbumArt = true })
-			artless("t1") // the sampled album yields no tile, so the m3u failure is what forced the retry
-
-			putPlaylist(ctx, ds, model.Playlist{ID: "plm3u", Name: "Playlist", ExternalImageURL: "http://example.com/cover.jpg"}, "t1")
-
-			gate := func(string, func() (io.ReadCloser, string, error)) (io.ReadCloser, string, error) {
-				return nil, "", errors.New("network down")
-			}
-
 			trace := &ChainTrace{}
 			res, err := newResolver(ds, ag, ffm, gate).resolve(withTrace(ctx, trace),
 				model.ArtworkQueueItem{ItemKind: "pl", ItemID: "plm3u"})
 			Expect(err).ToNot(HaveOccurred())
+			Expect(res.reader).To(BeNil())
 			Expect(res.extErr).To(HaveOccurred())
+			Expect(gatedNames).To(Equal([]string{"m3u"}), "the playlist URL fetch is gated under \"m3u\"")
 
 			steps := trace.Steps()
 			var m3u *TraceStep

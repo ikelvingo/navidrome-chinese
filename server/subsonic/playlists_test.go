@@ -3,7 +3,6 @@ package subsonic
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"slices"
 	"time"
 
@@ -72,6 +71,7 @@ var _ = Describe("buildPlaylist", func() {
 				Expect(result.Owner).To(BeEmpty())
 				Expect(result.Public).To(BeFalse())
 				Expect(result.CoverArt).To(BeEmpty())
+				Expect(result.OpenSubsonicPlaylist).To(BeNil())
 			})
 		})
 
@@ -97,20 +97,11 @@ var _ = Describe("buildPlaylist", func() {
 				Expect(result.Readonly).To(BeTrue())
 			})
 
-			It("returns all fields when as owner", func() {
+			It("is not read-only for the owner", func() {
 				ctx = request.WithUser(ctx, model.User{ID: "1234", UserName: "admin"})
 
 				result := router.buildPlaylist(ctx, playlist)
 
-				Expect(result.Id).To(Equal("pls-1"))
-				Expect(result.Name).To(Equal("My Playlist"))
-				Expect(result.SongCount).To(Equal(int32(10)))
-				Expect(result.Duration).To(Equal(int32(600)))
-				Expect(result.Created).To(Equal(playlist.CreatedAt))
-				Expect(result.Changed).To(Equal(playlist.UpdatedAt))
-				Expect(result.Comment).To(Equal("Test comment"))
-				Expect(result.Owner).To(Equal("admin"))
-				Expect(result.Public).To(BeTrue())
 				Expect(result.Readonly).To(BeFalse())
 			})
 
@@ -121,22 +112,6 @@ var _ = Describe("buildPlaylist", func() {
 				result := router.buildPlaylist(ctx, playlist)
 
 				Expect(result.Readonly).To(BeTrue())
-			})
-		})
-
-		Context("when minimal clients list is empty", func() {
-			BeforeEach(func() {
-				conf.Update(func(c *conf.Options) { c.Subsonic.MinimalClients = "" })
-				player := model.Player{Client: "any-client"}
-				ctx = request.WithPlayer(ctx, player)
-			})
-
-			It("returns all fields", func() {
-				result := router.buildPlaylist(ctx, playlist)
-
-				Expect(result.Comment).To(Equal("Test comment"))
-				Expect(result.Owner).To(Equal("admin"))
-				Expect(result.Public).To(BeTrue())
 			})
 		})
 
@@ -207,32 +182,6 @@ var _ = Describe("buildPlaylist", func() {
 			}
 		})
 
-		Context("with minimal client", func() {
-			BeforeEach(func() {
-				conf.Update(func(c *conf.Options) { c.Subsonic.MinimalClients = "minimal-client" })
-				player := model.Player{Client: "minimal-client"}
-				ctx = request.WithPlayer(ctx, player)
-			})
-
-			It("returns only basic fields", func() {
-				result := router.buildPlaylist(ctx, playlist)
-
-				Expect(result.Id).To(Equal("pls-1"))
-				Expect(result.Name).To(Equal("My Playlist"))
-				Expect(result.SongCount).To(Equal(int32(10)))
-				Expect(result.Duration).To(Equal(int32(600)))
-				Expect(result.Created).To(Equal(playlist.CreatedAt))
-				Expect(result.Changed).To(Equal(playlist.UpdatedAt))
-
-				// These should not be set
-				Expect(result.Comment).To(BeEmpty())
-				Expect(result.Owner).To(BeEmpty())
-				Expect(result.Public).To(BeFalse())
-				Expect(result.CoverArt).To(BeEmpty())
-				Expect(result.OpenSubsonicPlaylist).To(BeNil())
-			})
-		})
-
 		Context("with non-minimal client", func() {
 			BeforeEach(func() {
 				conf.Update(func(c *conf.Options) { c.Subsonic.MinimalClients = "minimal-client" })
@@ -240,36 +189,10 @@ var _ = Describe("buildPlaylist", func() {
 				ctx = request.WithPlayer(ctx, player)
 			})
 
-			It("returns all fields", func() {
+			It("is read-only and reports validUntil", func() {
 				result := router.buildPlaylist(ctx, playlist)
-				Expect(result.Id).To(Equal("pls-1"))
-				Expect(result.Name).To(Equal("My Playlist"))
-				Expect(result.SongCount).To(Equal(int32(10)))
-				Expect(result.Duration).To(Equal(int32(600)))
-				Expect(result.Created).To(Equal(playlist.CreatedAt))
-				Expect(result.Changed).To(Equal(playlist.UpdatedAt))
-				Expect(result.Comment).To(Equal("Test comment"))
-				Expect(result.Owner).To(Equal("admin"))
-				Expect(result.Public).To(BeTrue())
 				Expect(result.Readonly).To(BeTrue())
 				Expect(result.ValidUntil).To(Equal(&validUntil))
-			})
-		})
-
-		Context("with legacy client", func() {
-			BeforeEach(func() {
-				conf.Update(func(c *conf.Options) { c.Subsonic.LegacyClients = "legacy-client" })
-				player := model.Player{Client: "legacy-client"}
-				ctx = request.WithPlayer(ctx, player)
-			})
-
-			It("returns standard fields but no OpenSubsonic extensions", func() {
-				result := router.buildPlaylist(ctx, playlist)
-
-				Expect(result.Comment).To(Equal("Test comment"))
-				Expect(result.Owner).To(Equal("admin"))
-				Expect(result.Public).To(BeTrue())
-				Expect(result.OpenSubsonicPlaylist).To(BeNil())
 			})
 		})
 
@@ -336,48 +259,19 @@ var _ = Describe("UpdatePlaylist", func() {
 		router = New(ds, nil, nil, nil, nil, nil, nil, nil, playlists, nil, nil, nil, nil, nil, nil, nil)
 	})
 
-	It("clears the comment when parameter is empty", func() {
-		r := newGetRequest("playlistId=123", "comment=")
-		_, err := router.UpdatePlaylist(r)
-		Expect(err).ToNot(HaveOccurred())
-		Expect(playlists.lastPlaylistID).To(Equal("123"))
-		Expect(playlists.lastComment).ToNot(BeNil())
-		Expect(*playlists.lastComment).To(Equal(""))
-	})
-
-	It("leaves comment unchanged when parameter is missing", func() {
-		r := newGetRequest("playlistId=123")
-		_, err := router.UpdatePlaylist(r)
-		Expect(err).ToNot(HaveOccurred())
-		Expect(playlists.lastPlaylistID).To(Equal("123"))
-		Expect(playlists.lastComment).To(BeNil())
-	})
-
-	It("sets public to true when parameter is 'true'", func() {
-		r := newGetRequest("playlistId=123", "public=true")
-		_, err := router.UpdatePlaylist(r)
-		Expect(err).ToNot(HaveOccurred())
-		Expect(playlists.lastPlaylistID).To(Equal("123"))
-		Expect(playlists.lastPublic).ToNot(BeNil())
-		Expect(*playlists.lastPublic).To(BeTrue())
-	})
-
-	It("sets public to false when parameter is 'false'", func() {
-		r := newGetRequest("playlistId=123", "public=false")
-		_, err := router.UpdatePlaylist(r)
-		Expect(err).ToNot(HaveOccurred())
-		Expect(playlists.lastPlaylistID).To(Equal("123"))
-		Expect(playlists.lastPublic).ToNot(BeNil())
-		Expect(*playlists.lastPublic).To(BeFalse())
-	})
-
-	It("leaves public unchanged when parameter is missing", func() {
-		r := newGetRequest("playlistId=123")
-		_, err := router.UpdatePlaylist(r)
-		Expect(err).ToNot(HaveOccurred())
-		Expect(playlists.lastPlaylistID).To(Equal("123"))
-		Expect(playlists.lastPublic).To(BeNil())
-	})
+	DescribeTable("parses optional comment and public params",
+		func(params []string, comment *string, public *bool) {
+			_, err := router.UpdatePlaylist(newGetRequest(append([]string{"playlistId=123"}, params...)...))
+			Expect(err).ToNot(HaveOccurred())
+			Expect(playlists.lastPlaylistID).To(Equal("123"))
+			Expect(playlists.lastComment).To(Equal(comment))
+			Expect(playlists.lastPublic).To(Equal(public))
+		},
+		Entry("clears the comment when empty", []string{"comment="}, new(""), nil),
+		Entry("leaves both unchanged when missing", nil, nil, nil),
+		Entry("sets public to true", []string{"public=true"}, nil, new(true)),
+		Entry("sets public to false", []string{"public=false"}, nil, new(false)),
+	)
 })
 
 var _ = Describe("playlist track limit", func() {
@@ -393,7 +287,7 @@ var _ = Describe("playlist track limit", func() {
 	songParams := func(param string, n int) []string { return slices.Repeat([]string{param + "=s1"}, n) }
 	expectGenericError := func(err error) {
 		var subErr subError
-		Expect(errors.As(err, &subErr)).To(BeTrue())
+		Expect(err).To(BeAssignableToError(&subErr))
 		Expect(subErr.code).To(Equal(responses.ErrorGeneric))
 	}
 

@@ -14,6 +14,7 @@ import (
 
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/navidrome/navidrome/conf"
+	"github.com/navidrome/navidrome/db/sqlb"
 	"github.com/navidrome/navidrome/log"
 	"github.com/navidrome/navidrome/model/id"
 	"github.com/navidrome/navidrome/plugins/capabilities"
@@ -64,7 +65,7 @@ func (qs *queueState) notifyWorkers() {
 	}
 }
 
-// taskQueueServiceImpl implements host.TaskQueueService with SQLite persistence
+// taskQueueServiceImpl implements host.TaskService with SQLite persistence
 // and background worker goroutines for task execution.
 type taskQueueServiceImpl struct {
 	pluginName     string
@@ -125,7 +126,7 @@ func newTaskQueueService(ctx context.Context, pluginName string, manager *Manage
 // createTaskQueueSchema applies schema migrations to the taskqueue database.
 // New migrations must be appended at the end of the slice.
 func createTaskQueueSchema(ctx context.Context, db *sql.DB) error {
-	return migrateDB(ctx, db, []string{
+	return migrateDB(ctx, db, []sqlb.SQL{
 		`CREATE TABLE IF NOT EXISTS queues (
 			name TEXT PRIMARY KEY,
 			concurrency INTEGER NOT NULL DEFAULT 1,
@@ -147,7 +148,7 @@ func createTaskQueueSchema(ctx context.Context, db *sql.DB) error {
 			message TEXT NOT NULL DEFAULT ''
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_tasks_dequeue ON tasks(queue_name, status, next_run_at)`,
-	})
+	}, nil)
 }
 
 // applyConfigDefaults fills zero-value config fields with sensible defaults
@@ -337,8 +338,8 @@ func (s *taskQueueServiceImpl) Cancel(ctx context.Context, taskID string) error 
 	return nil
 }
 
-// ClearQueue removes all pending tasks from the named queue.
-// Running tasks are not affected. Returns the number of tasks removed.
+// ClearQueue cancels all pending tasks in the named queue.
+// Running tasks are not affected. Returns the number of tasks cancelled.
 func (s *taskQueueServiceImpl) ClearQueue(ctx context.Context, queueName string) (int64, error) {
 	s.mu.Lock()
 	_, exists := s.queues[queueName]

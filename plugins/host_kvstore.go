@@ -15,6 +15,7 @@ import (
 	"github.com/dustin/go-humanize"
 	_ "github.com/mattn/go-sqlite3"
 	"github.com/navidrome/navidrome/conf"
+	"github.com/navidrome/navidrome/db/sqlb"
 	"github.com/navidrome/navidrome/log"
 	"github.com/navidrome/navidrome/plugins/host"
 	"github.com/navidrome/navidrome/utils/slice"
@@ -92,7 +93,7 @@ func newKVStoreService(ctx context.Context, pluginName string, perm *KVStorePerm
 // createKVStoreSchema applies schema migrations to the kvstore database.
 // New migrations must be appended at the end of the slice.
 func createKVStoreSchema(ctx context.Context, db *sql.DB) error {
-	return migrateDB(ctx, db, []string{
+	return migrateDB(ctx, db, []sqlb.SQL{
 		`CREATE TABLE IF NOT EXISTS kvstore (
 			key TEXT PRIMARY KEY NOT NULL,
 			value BLOB NOT NULL,
@@ -103,7 +104,7 @@ func createKVStoreSchema(ctx context.Context, db *sql.DB) error {
 		`ALTER TABLE kvstore ADD COLUMN expires_at DATETIME DEFAULT NULL`,
 		`CREATE INDEX idx_kvstore_expires_at ON kvstore(expires_at)`,
 		`UPDATE kvstore SET size = length(CAST(key AS BLOB)) + length(value)`,
-	})
+	}, nil)
 }
 
 // storageUsed returns the current total storage used by non-expired keys.
@@ -156,8 +157,7 @@ func (s *kvstoreServiceImpl) setValue(ctx context.Context, key string, value []b
 		return err
 	}
 
-	// Compute expires_at: sql.NullString{Valid:false} sends NULL (no expiration),
-	// otherwise we send a concrete timestamp.
+	// A NULL modifier makes datetime('now', ?) return NULL, which means no expiration.
 	var expiresAt sql.NullString
 	if ttlSeconds > 0 {
 		expiresAt = sql.NullString{String: fmt.Sprintf("+%d seconds", ttlSeconds), Valid: true}
@@ -306,15 +306,11 @@ func (s *kvstoreServiceImpl) GetMany(ctx context.Context, keys []string) (map[st
 	const batchSize = 200
 	result := make(map[string][]byte)
 	for chunk := range slice.CollectChunks(slices.Values(keys), batchSize) {
-		placeholders := make([]string, len(chunk))
-		args := make([]any, len(chunk))
-		for i, key := range chunk {
-			placeholders[i] = "?"
-			args[i] = key
+		query, args, err := sqlb.Expr(`SELECT key, value FROM kvstore WHERE key IN (?) AND `+notExpiredFilter, sqlb.List(chunk)).ToSQL()
+		if err != nil {
+			return nil, err
 		}
-
-		query := `SELECT key, value FROM kvstore WHERE key IN (` + strings.Join(placeholders, ",") + `) AND ` + notExpiredFilter //nolint:gosec // placeholders are always "?"
-		rows, err := s.db.QueryContext(ctx, query, args...)
+		rows, err := s.db.QueryContext(ctx, string(query), args...)
 		if err != nil {
 			return nil, fmt.Errorf("querying values: %w", err)
 		}

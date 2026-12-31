@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/Masterminds/squirrel"
+	"github.com/navidrome/navidrome/db/sqlb"
 	"github.com/navidrome/navidrome/log"
 	"github.com/navidrome/navidrome/model"
 	"github.com/navidrome/navidrome/model/request"
@@ -23,10 +23,10 @@ import (
 
 // notMissing excludes items whose backing files are all gone ("missing" is a real column on
 // album, artist and media_file).
-var notMissing = squirrel.Eq{"missing": false}
+var notMissing = sqlb.Eq{"missing": false}
 
 // searchTerm trims, so a whitespace-only term is not a search: doSearch would read it as "match
-// everything" and materialize the library, where the unfiltered path streams.
+// everything", but capped at the search limits, where the unfiltered path streams every row.
 func searchTerm(p *req.Values) string {
 	return strings.TrimSpace(p.StringOr("searchterm", ""))
 }
@@ -45,7 +45,7 @@ type itemFilters struct {
 }
 
 // parseItemFilters reads the standalone params first and lets the Filters list win, matching real
-// Jellyfin. Tokens with no Navidrome equivalent (Likes, IsFolder, IsResumable) are dropped.
+// Jellyfin. Other tokens (Likes, IsFolder, IsResumable) are dropped.
 func parseItemFilters(p *req.Values) itemFilters {
 	f := itemFilters{favorite: p.BoolPtr("isfavorite"), played: p.BoolPtr("isplayed")}
 	for token := range strings.SplitSeq(joinedStrings(p, "filters"), ",") {
@@ -63,20 +63,20 @@ func parseItemFilters(p *req.Values) itemFilters {
 
 // predicates renders the filters as annotation-column conditions. The negative cases have to match
 // NULL as well: annotations are LEFT JOINed, so an item nobody has touched has no row at all.
-func (f itemFilters) predicates() []squirrel.Sqlizer {
-	var out []squirrel.Sqlizer
+func (f itemFilters) predicates() []sqlb.Sqlizer {
+	var out []sqlb.Sqlizer
 	if f.favorite != nil {
 		if *f.favorite {
-			out = append(out, squirrel.Eq{"starred": true})
+			out = append(out, sqlb.Eq{"starred": true})
 		} else {
-			out = append(out, squirrel.Or{squirrel.Eq{"starred": nil}, squirrel.Eq{"starred": false}})
+			out = append(out, sqlb.Or{sqlb.Eq{"starred": nil}, sqlb.Eq{"starred": false}})
 		}
 	}
 	if f.played != nil {
 		if *f.played {
-			out = append(out, squirrel.Gt{"play_count": 0})
+			out = append(out, sqlb.Gt{"play_count": 0})
 		} else {
-			out = append(out, squirrel.Or{squirrel.Eq{"play_count": nil}, squirrel.Eq{"play_count": 0}})
+			out = append(out, sqlb.Or{sqlb.Eq{"play_count": nil}, sqlb.Eq{"play_count": 0}})
 		}
 	}
 	return out
@@ -98,9 +98,9 @@ func (api *Router) getItems(w http.ResponseWriter, r *http.Request) {
 // itemsResult is the outcome of a collection query: a materialized page, or a cursor opener so a
 // full-library response never builds every DTO at once. Exactly one of items/openCursor is set.
 //
-// openCursor is deferred rather than opened here: it must run after the ServerId lookup, which
-// writes to the DB on first use and would deadlock against an open reader, but before the first
-// response byte, so a failed open is still a clean error rather than a truncated 200.
+// openCursor is deferred: it must run after the ServerId lookup, which needs a pooled connection of its
+// own and could wait forever for the one the cursor holds, but before the first response byte, so a
+// failed open is still a clean error rather than a truncated 200.
 type itemsResult struct {
 	items      []dto.BaseItemDto
 	openCursor func() (iter.Seq2[dto.BaseItemDto, error], error)
@@ -165,11 +165,12 @@ func chained(results []itemsResult, total, skip int) itemsResult {
 	return streamed(open, total, skip)
 }
 
-// streamCursor builds a deferred opener that maps each row as it's yielded. It takes the cursor's
-// underlying func type, so callers wrap repo.GetCursor for the named type to infer T.
-func streamCursor[T any](openCursor func() (func(func(T, error) bool), error), toItem func(T) dto.BaseItemDto) func() (iter.Seq2[dto.BaseItemDto, error], error) {
+// streamCursor builds a deferred opener that maps each row as it's yielded.
+func streamCursor[T any](ctx context.Context, getCursor func(context.Context, ...model.QueryOptions) (iter.Seq2[T, error], error),
+	opts model.QueryOptions, toItem func(T) dto.BaseItemDto,
+) func() (iter.Seq2[dto.BaseItemDto, error], error) {
 	return func() (iter.Seq2[dto.BaseItemDto, error], error) {
-		cursor, err := openCursor()
+		cursor, err := getCursor(ctx, opts)
 		if err != nil {
 			return nil, err
 		}
@@ -521,12 +522,12 @@ func (api *Router) queryTypeWindow(ctx context.Context, itemType string, window 
 // mergeTypesPaged runs each type's query concurrently, then round-robins the per-type rows so the limited page
 // is a mix rather than one type's rows followed by the next.
 func (api *Router) mergeTypesPaged(ctx context.Context, q itemsQuery, offset int) (itemsResult, error) {
-	// Each per-type query needs at most offset+limit rows (worst case: one type fills the whole window).
-	window := offset + q.limit
+	// Each type needs at most offset+limit rows; each term is capped so a huge one can't overflow the sum.
+	ceiling := maxMergeWindow
 	if q.search != "" {
-		// Capping offset before the sum keeps a huge StartIndex from wrapping the window negative.
-		window = min(min(offset, maxSearchLimit)+q.limit, maxSearchLimit)
+		ceiling = maxSearchLimit
 	}
+	window := min(min(offset, ceiling)+min(q.limit, ceiling), ceiling)
 	lists := make([][]dto.BaseItemDto, len(q.types))
 	totals := make([]int, len(q.types))
 	g, ctx := errgroup.WithContext(ctx)
@@ -553,12 +554,10 @@ func (api *Router) mergeTypesPaged(ctx context.Context, q itemsQuery, offset int
 		total += t
 	}
 	items := interleave(lists)
-	if q.search != "" {
-		// Past the window the merged order isn't the true one, so drop it rather than serve another
-		// type's rows. The total is what's pageable overall, so a client paging on it won't stop early.
-		items = items[:min(window, len(items))]
-		total = min(total, maxSearchLimit)
-	}
+	// Past the window the merged order isn't the true one, so drop it rather than serve another
+	// type's rows. The total is what's pageable overall, so a client paging on it won't stop early.
+	items = items[:min(window, len(items))]
+	total = min(total, ceiling)
 	return materialized(result(paginate(items, offset, q.limit), total, q.offset)), nil
 }
 
@@ -671,9 +670,9 @@ func parseTypes(types string) []string {
 	return slice.Unique(recognized)
 }
 
-// pageParams reads StartIndex/Limit; Jellyfin treats a negative StartIndex as 0.
+// pageParams reads StartIndex/Limit, treating a negative StartIndex as 0 and a negative Limit as none.
 func pageParams(p *req.Values) (offset, limit int) {
-	return max(p.IntOr("startindex", 0), 0), p.IntOr("limit", 0)
+	return max(p.IntOr("startindex", 0), 0), max(p.IntOr("limit", 0), 0)
 }
 
 // paginate applies StartIndex/Limit to an in-memory item list (single-type queries push Offset/Max
@@ -749,6 +748,7 @@ func interleave(lists [][]dto.BaseItemDto) []dto.BaseItemDto {
 const (
 	defaultSearchLimit = 100
 	maxSearchLimit     = 2000
+	maxMergeWindow     = 10000
 )
 
 // clampLimit bounds a client-supplied limit, 0 or less meaning it sent none, so it can't drive an
@@ -783,16 +783,16 @@ func searchPage[S ~[]E, E any](opts model.QueryOptions, search func(model.QueryO
 func (api *Router) listAlbums(ctx context.Context, opts model.QueryOptions, q itemsQuery) (itemsResult, error) {
 	toItem := func(al model.Album) dto.BaseItemDto { return dto.AlbumToBaseItem(al, q.fields) }
 	repo := api.ds.Album()
-	filters := squirrel.And{}
+	filters := sqlb.And{}
 	// For albums, ParentId (browse an artist) and AlbumArtistIds/ArtistIds both mean "this artist's
 	// albums"; contributingArtistIds means "albums they only appear on" (Featured On).
 	switch {
 	case q.contributingOnly && len(q.artistIds) > 0:
-		filters = append(filters, filter.AlbumsByContributingArtistID(q.artistIds).Filters)
+		filters = append(filters, filter.AlbumsByContributingArtistIDs(q.artistIds...).Filters)
 	case len(q.artistIds) > 0:
-		filters = append(filters, filter.AlbumsByArtistID(q.artistIds).Filters)
+		filters = append(filters, filter.AlbumsByArtistIDs(q.artistIds...).Filters)
 	case q.entityParent != "":
-		filters = append(filters, filter.AlbumsByArtistID(q.entityParent).Filters)
+		filters = append(filters, filter.AlbumsByArtistIDs(q.entityParent).Filters)
 	default:
 		filters = append(filters, notMissing)
 	}
@@ -823,20 +823,18 @@ func (api *Router) listAlbums(ctx context.Context, opts model.QueryOptions, q it
 		return materialized(result(slice.Map(albums, toItem), total, opts.Offset)), nil
 	}
 	total, _ := repo.CountAll(ctx, model.QueryOptions{Filters: opts.Filters})
-	open := streamCursor(func() (func(func(model.Album, error) bool), error) {
-		return repo.GetCursor(ctx, opts)
-	}, toItem)
+	open := streamCursor(ctx, repo.GetCursor, opts, toItem)
 	return streamed(open, int(total), opts.Offset), nil
 }
 
 func (api *Router) listSongs(ctx context.Context, opts model.QueryOptions, q itemsQuery) (itemsResult, error) {
 	toItem := func(mf model.MediaFile) dto.BaseItemDto { return dto.SongToBaseItem(mf, q.fields) }
 	repo := api.ds.MediaFile()
-	filters := squirrel.And{}
+	filters := sqlb.And{}
 	// For songs, ArtistIds/AlbumArtistIds selects an artist's tracks; ParentId selects an album's.
 	switch {
 	case len(q.artistIds) > 0:
-		filters = append(filters, filter.SongsByArtistID(q.artistIds).Filters)
+		filters = append(filters, filter.SongsByArtistIDs(q.artistIds...).Filters)
 	case q.entityParent != "":
 		filters = append(filters, filter.SongsByAlbum(q.entityParent).Filters)
 	default:
@@ -878,9 +876,7 @@ func (api *Router) listSongs(ctx context.Context, opts model.QueryOptions, q ite
 	}
 	// A full-library request (Finamp's sync, with MediaSources) is tens of thousands of fat rows.
 	total, _ := repo.CountAll(ctx, model.QueryOptions{Filters: opts.Filters})
-	open := streamCursor(func() (func(func(model.MediaFile, error) bool), error) {
-		return repo.GetCursorWithArtwork(ctx, opts)
-	}, toItem)
+	open := streamCursor(ctx, repo.GetCursorWithArtwork, opts, toItem)
 	return streamed(open, int(total), opts.Offset), nil
 }
 
@@ -897,7 +893,7 @@ func (api *Router) listArtists(ctx context.Context, opts model.QueryOptions, q i
 	// filters differently. Role isn't applied to search for the same reason — it's a name lookup.
 	if q.search != "" {
 		if len(q.scopeIDs) > 0 {
-			opts.Filters = squirrel.Eq{"library_id": q.scopeIDs}
+			opts.Filters = sqlb.Eq{"library_id": q.scopeIDs}
 		}
 		artists, total, err := searchPage(opts, func(o model.QueryOptions) (model.Artists, error) {
 			return repo.Search(ctx, q.search, o)
@@ -908,7 +904,7 @@ func (api *Router) listArtists(ctx context.Context, opts model.QueryOptions, q i
 		return materialized(result(slice.Map(artists, toItem), total, opts.Offset)), nil
 	}
 
-	filters := squirrel.And{notMissing}
+	filters := sqlb.And{notMissing}
 	filters = append(filters, q.filters.predicates()...)
 	if len(q.genreIds) > 0 {
 		filters = append(filters, filter.ArtistsByGenreID(q.genreIds))
@@ -917,9 +913,7 @@ func (api *Router) listArtists(ctx context.Context, opts model.QueryOptions, q i
 	opts = filter.ArtistsByRole(opts, role)
 	opts = filter.ApplyArtistLibraryFilter(opts, q.scopeIDs)
 	total, _ := repo.CountAll(ctx, model.QueryOptions{Filters: opts.Filters})
-	open := streamCursor(func() (func(func(model.Artist, error) bool), error) {
-		return repo.GetCursor(ctx, opts)
-	}, toItem)
+	open := streamCursor(ctx, repo.GetCursor, opts, toItem)
 	return streamed(open, int(total), opts.Offset), nil
 }
 
@@ -935,25 +929,23 @@ func (api *Router) listGenres(ctx context.Context, opts model.QueryOptions) (ite
 	return materialized(result(paginate(items, opts.Offset, opts.Max), len(items), opts.Offset)), nil
 }
 
-// listPlaylists lists playlists visible to the current user. Visibility (public or owned) is
-// enforced by playlistRepository, not scopeIDs.
+// listPlaylists lists playlists visible to the current user. Visibility (public or owned, or any for an
+// admin) is enforced by playlistRepository, not scopeIDs.
 func (api *Router) listPlaylists(ctx context.Context, opts model.QueryOptions, q itemsQuery) (itemsResult, error) {
 	if preds := q.filters.predicates(); len(preds) > 0 {
-		opts.Filters = squirrel.And(preds)
+		opts.Filters = sqlb.And(preds)
 	}
 	repo := api.ds.Playlist()
 	total, err := repo.CountAll(ctx, model.QueryOptions{Filters: opts.Filters})
 	if err != nil {
 		return itemsResult{}, err
 	}
-	open := streamCursor(func() (func(func(model.Playlist, error) bool), error) {
-		return repo.GetCursor(ctx, opts)
-	}, func(p model.Playlist) dto.BaseItemDto { return dto.PlaylistToBaseItem(p, q.fields) })
+	open := streamCursor(ctx, repo.GetCursor, opts, func(p model.Playlist) dto.BaseItemDto { return dto.PlaylistToBaseItem(p, q.fields) })
 	return streamed(open, int(total), opts.Offset), nil
 }
 
 // resolveItemByID resolves a decoded navidrome id to its BaseItemDto, trying library view, album,
-// artist, song, playlist and genre in turn. Albums and songs report not-found when the user lacks access
+// artist, song, radio station, playlist and genre in turn. Albums and songs report not-found when the user lacks access
 // to their library, so an id can't probe content outside the user's libraries.
 func (api *Router) resolveItemByID(ctx context.Context, id string, fields dto.Fields) (dto.BaseItemDto, bool) {
 	// The synthetic playlists folder must resolve by the id we advertised, not 404.
@@ -1002,7 +994,7 @@ func (api *Router) songsByIDs(ctx context.Context, ids []string) map[string]mode
 	songs := make(map[string]model.MediaFile, len(ids))
 	// Chunked to stay under SQLITE_MAX_VARIABLE_NUMBER, like playqueue's loadTracks.
 	for chunk := range slice.CollectChunks(slices.Values(ids), 500) {
-		mfs, err := api.ds.MediaFile().GetAll(ctx, model.QueryOptions{Filters: squirrel.Eq{"media_file.id": chunk}})
+		mfs, err := api.ds.MediaFile().GetAll(ctx, model.QueryOptions{Filters: sqlb.Eq{"media_file.id": chunk}})
 		if err != nil {
 			log.Error(ctx, "Jellyfin API: error fetching songs by id", err)
 			continue
@@ -1069,7 +1061,7 @@ func (api *Router) getLatest(w http.ResponseWriter, r *http.Request) {
 	p := req.Params(r)
 	fields := dto.ParseFields(p.Strings("fields")...)
 	opts := filter.AlbumsByNewest()
-	opts.Max = p.IntOr("limit", 20)
+	opts.Max = clampLimit(p.IntOr("limit", 0), 20, maxSearchLimit)
 	parentID, ok := decodeFilterParam(p.StringOr("parentid", ""))
 	if !ok {
 		http.Error(w, "Not Found", http.StatusNotFound)
@@ -1079,13 +1071,11 @@ func (api *Router) getLatest(w http.ResponseWriter, r *http.Request) {
 	// rather than widening back to every library.
 	scopeIDs, isLibrary := resolveLibraryScope(ctx, parentID)
 	if parentID != "" && !isLibrary {
-		opts.Filters = squirrel.And{opts.Filters, filter.AlbumsByArtistID(parentID).Filters}
+		opts = opts.Where(filter.AlbumsByArtistIDs(parentID).Filters)
 	}
 	opts = filter.ApplyLibraryFilter(opts, scopeIDs)
 	repo := api.ds.Album()
-	open := streamCursor(func() (func(func(model.Album, error) bool), error) {
-		return repo.GetCursor(ctx, opts)
-	}, func(al model.Album) dto.BaseItemDto { return dto.AlbumToBaseItem(al, fields) })
+	open := streamCursor(ctx, repo.GetCursor, opts, func(al model.Album) dto.BaseItemDto { return dto.AlbumToBaseItem(al, fields) })
 	api.writeItemsArray(w, r, streamed(open, 0, 0))
 }
 

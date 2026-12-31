@@ -2,6 +2,7 @@ package log
 
 import (
 	"errors"
+	"maps"
 	"net/url"
 	"testing"
 
@@ -38,53 +39,6 @@ func TestLevels(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			h.AcceptedLevels = test.acceptedLevels
 			levels := h.Levels()
-			assert.Equal(t, test.expected, levels, test.description)
-		})
-	}
-}
-
-type levelThresholdTest struct {
-	name        string
-	level       logrus.Level
-	expected    []logrus.Level
-	description string
-}
-
-// levelThreshold returns a []logrus.Level including all levels
-// above and including the level given. If the provided level does not exit,
-// an empty slice is returned.
-func levelThreshold(l logrus.Level) []logrus.Level {
-	if int(l) >= len(logrus.AllLevels) {
-		return []logrus.Level{}
-	}
-	return logrus.AllLevels[:l+1]
-}
-
-func TestLevelThreshold(t *testing.T) {
-	tests := []levelThresholdTest{
-		{
-			name:        "unknownLogLevel",
-			level:       logrus.Level(100),
-			expected:    []logrus.Level{},
-			description: "An empty Level slice was expected but was not returned",
-		},
-		{
-			name:        "levelPastLast",
-			level:       logrus.Level(len(logrus.AllLevels)),
-			expected:    []logrus.Level{},
-			description: "An empty Level slice was expected for the first level past TraceLevel",
-		},
-		{
-			name:        "errorLogLevel",
-			level:       logrus.ErrorLevel,
-			expected:    []logrus.Level{logrus.PanicLevel, logrus.FatalLevel, logrus.ErrorLevel},
-			description: "The panic, fatal, and error levels were expected but were not returned",
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			levels := levelThreshold(test.level)
 			assert.Equal(t, test.expected, levels, test.description)
 		})
 	}
@@ -199,7 +153,8 @@ func TestFireRedactsContextSecrets(t *testing.T) {
 
 func TestFireRedactsContextSecretsInAnyValueType(t *testing.T) {
 	ctx := WithSecrets(t.Context(), "s3cr3t-value")
-	var nilErr *url.Error
+	// A value receiver panics on a nil pointer without triggering a Windows access violation.
+	var nilErr *url.EscapeError
 	e := &logrus.Entry{
 		Context: ctx,
 		Data: logrus.Fields{
@@ -240,4 +195,57 @@ func TestFireIgnoresShortSecrets(t *testing.T) {
 
 	assert.Nil(t, (&Hook{}).Fire(e))
 	assert.Equal(t, "abc in UPDATE ... abc", e.Message)
+}
+
+func BenchmarkFire(b *testing.B) {
+	loginFields := logrus.Fields{
+		"requestId": "host/x7Kp2mQ9aB-000042", "auth": "subsonic", "username": "johndoe",
+		"remoteAddr": "192.168.1.50:51234", "error": "data not found",
+	}
+	benchmarks := []struct {
+		name    string
+		secrets []string
+		message string
+		data    logrus.Fields
+	}{
+		{
+			name:    "invalid login",
+			message: "API: Invalid login",
+			data:    loginFields,
+		},
+		{
+			name:    "request with credentials",
+			message: "HTTP: GET http://music.example.com/rest/ping.view?u=johndoe&t=26719a1196d2a940705a59634eb18eab&s=c19b2d&v=1.16.1&c=app&f=json",
+			data: logrus.Fields{
+				"requestId": "host/x7Kp2mQ9aB-000042", "remoteAddr": "192.168.1.50:51234", "elapsedTime": "1.2ms",
+				"httpStatus": 200, "responseSize": 173, "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+			},
+		},
+		{
+			name:    "map field",
+			message: "SQL: `SELECT * FROM user WHERE user_name = {:p0} LIMIT 1`",
+			data: logrus.Fields{
+				"requestId": "host/x7Kp2mQ9aB-000042", "args": map[string]any{"p0": "johndoe", "p1": 1},
+				"rowsAffected": int64(1), "elapsedTime": "120µs",
+			},
+		},
+		{
+			name:    "context secrets",
+			secrets: []string{"s3cr3t-value"},
+			message: "API: Invalid login",
+			data:    loginFields,
+		},
+	}
+	for _, bm := range benchmarks {
+		b.Run(bm.name, func(b *testing.B) {
+			e := &logrus.Entry{Context: WithSecrets(b.Context(), bm.secrets...), Data: logrus.Fields{}}
+			b.ReportAllocs()
+			for b.Loop() {
+				// Fire changes the entry in place, so restore it for each iteration.
+				e.Message = bm.message
+				maps.Copy(e.Data, bm.data)
+				_ = redacted.Fire(e)
+			}
+		})
+	}
 }

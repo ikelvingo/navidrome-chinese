@@ -1,8 +1,8 @@
 package e2e
 
 import (
-	"github.com/Masterminds/squirrel"
 	"github.com/navidrome/navidrome/conf"
+	"github.com/navidrome/navidrome/db/sqlb"
 	"github.com/navidrome/navidrome/model"
 	"github.com/navidrome/navidrome/server/subsonic/responses"
 	. "github.com/onsi/ginkgo/v2"
@@ -19,14 +19,14 @@ var _ = Describe("Sharing Endpoints", Ordered, func() {
 		setupTestDB()
 
 		albums, err := ds.Album().GetAll(ctx, model.QueryOptions{
-			Filters: squirrel.Eq{"album.name": "Abbey Road"},
+			Filters: sqlb.Eq{"album.name": "Abbey Road"},
 		})
 		Expect(err).ToNot(HaveOccurred())
 		Expect(albums).ToNot(BeEmpty())
 		albumID = albums[0].ID
 
 		songs, err := ds.MediaFile().GetAll(ctx, model.QueryOptions{
-			Filters: squirrel.Eq{"title": "Come Together"},
+			Filters: sqlb.Eq{"title": "Come Together"},
 		})
 		Expect(err).ToNot(HaveOccurred())
 		Expect(songs).ToNot(BeEmpty())
@@ -82,13 +82,9 @@ var _ = Describe("Sharing Endpoints", Ordered, func() {
 
 	It("deleteShare removes it", func() {
 		resp := doReq("deleteShare", "id", shareID)
-
 		Expect(resp.Status).To(Equal(responses.StatusOK))
-	})
 
-	It("getShares returns empty after deletion", func() {
-		resp := doReq("getShares")
-
+		resp = doReq("getShares")
 		Expect(resp.Status).To(Equal(responses.StatusOK))
 		Expect(resp.Shares).ToNot(BeNil())
 		Expect(resp.Shares.Share).To(BeEmpty())
@@ -140,7 +136,7 @@ var _ = Describe("Sharing Cross-User Isolation", Ordered, func() {
 		userB = createUser("share-user-b", "share-user-b", "Share User B", false)
 
 		albums, err := ds.Album().GetAll(ctx, model.QueryOptions{
-			Filters: squirrel.Eq{"album.name": "Abbey Road"},
+			Filters: sqlb.Eq{"album.name": "Abbey Road"},
 		})
 		Expect(err).ToNot(HaveOccurred())
 		Expect(albums).ToNot(BeEmpty())

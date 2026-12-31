@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/navidrome/navidrome/conf"
@@ -21,6 +22,7 @@ import (
 	"github.com/navidrome/navidrome/model/id"
 	"github.com/navidrome/navidrome/model/request"
 	"github.com/navidrome/navidrome/persistence"
+	"github.com/navidrome/navidrome/persistence/persistencetest"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/sirupsen/logrus"
@@ -49,7 +51,7 @@ var _ = Describe("Auth", func() {
 			BeforeEach(func() {
 				req = httptest.NewRequestWithContext(ctx, http.MethodPost, "/createAdmin", strings.NewReader(`{"username":"johndoe", "password":"secret"}`))
 				resp = httptest.NewRecorder()
-				createdAt = time.Now()
+				createdAt = time.Now().Truncate(time.Millisecond) // as stored
 				createAdmin(ds)(resp, req)
 			})
 
@@ -131,7 +133,7 @@ var _ = Describe("Auth", func() {
 
 			It("sets auth data if IPv4 matches whitelist", func() {
 				req = req.WithContext(request.WithReverseProxyIp(req.Context(), trustedIpv4))
-				serveIndex(ds, fs, nil)(resp, req)
+				serveIndex(ds, fs, nil, nil)(resp, req)
 
 				config := extractAppConfig(resp.Body.String())
 				parsed := config["auth"].(map[string]any)
@@ -141,7 +143,7 @@ var _ = Describe("Auth", func() {
 
 			It("sets no auth data if IPv4 does not match whitelist", func() {
 				req = req.WithContext(request.WithReverseProxyIp(req.Context(), untrustedIpv4))
-				serveIndex(ds, fs, nil)(resp, req)
+				serveIndex(ds, fs, nil, nil)(resp, req)
 
 				config := extractAppConfig(resp.Body.String())
 				Expect(config["auth"]).To(BeNil())
@@ -149,7 +151,7 @@ var _ = Describe("Auth", func() {
 
 			It("sets auth data if IPv6 matches whitelist", func() {
 				req = req.WithContext(request.WithReverseProxyIp(req.Context(), trustedIpv6))
-				serveIndex(ds, fs, nil)(resp, req)
+				serveIndex(ds, fs, nil, nil)(resp, req)
 
 				config := extractAppConfig(resp.Body.String())
 				parsed := config["auth"].(map[string]any)
@@ -159,7 +161,7 @@ var _ = Describe("Auth", func() {
 
 			It("sets no auth data if IPv6 does not match whitelist", func() {
 				req = req.WithContext(request.WithReverseProxyIp(req.Context(), untrustedIpv6))
-				serveIndex(ds, fs, nil)(resp, req)
+				serveIndex(ds, fs, nil, nil)(resp, req)
 
 				config := extractAppConfig(resp.Body.String())
 				Expect(config["auth"]).To(BeNil())
@@ -170,7 +172,7 @@ var _ = Describe("Auth", func() {
 
 				req = req.WithContext(request.WithReverseProxyIp(req.Context(), trustedIpv4))
 				req.Header.Set("Remote-User", newUser)
-				serveIndex(ds, fs, nil)(resp, req)
+				serveIndex(ds, fs, nil, nil)(resp, req)
 
 				config := extractAppConfig(resp.Body.String())
 				parsed := config["auth"].(map[string]any)
@@ -180,7 +182,7 @@ var _ = Describe("Auth", func() {
 
 			It("sets auth data if user exists", func() {
 				req = req.WithContext(request.WithReverseProxyIp(req.Context(), trustedIpv4))
-				serveIndex(ds, fs, nil)(resp, req)
+				serveIndex(ds, fs, nil, nil)(resp, req)
 
 				config := extractAppConfig(resp.Body.String())
 				parsed := config["auth"].(map[string]any)
@@ -206,7 +208,7 @@ var _ = Describe("Auth", func() {
 				})
 
 				// No ReverseProxyIp in request context
-				serveIndex(ds, fs, nil)(resp, req)
+				serveIndex(ds, fs, nil, nil)(resp, req)
 
 				config := extractAppConfig(resp.Body.String())
 				Expect(config["auth"]).To(BeNil())
@@ -216,7 +218,7 @@ var _ = Describe("Auth", func() {
 				conf.Update(func(c *conf.Options) { c.Address = "unix:/tmp/navidrome-test" })
 
 				req = req.WithContext(request.WithReverseProxyIp(req.Context(), "@"))
-				serveIndex(ds, fs, nil)(resp, req)
+				serveIndex(ds, fs, nil, nil)(resp, req)
 
 				config := extractAppConfig(resp.Body.String())
 				Expect(config["auth"]).To(BeNil())
@@ -229,7 +231,7 @@ var _ = Describe("Auth", func() {
 				})
 
 				req = req.WithContext(request.WithReverseProxyIp(req.Context(), "@"))
-				serveIndex(ds, fs, nil)(resp, req)
+				serveIndex(ds, fs, nil, nil)(resp, req)
 
 				config := extractAppConfig(resp.Body.String())
 				parsed := config["auth"].(map[string]any)
@@ -373,38 +375,17 @@ var _ = Describe("Auth", func() {
 		})
 	})
 
-	Describe("tokenFromHeader", func() {
-		It("returns the token when the Authorization header is set correctly", func() {
+	DescribeTable("tokenFromHeader",
+		func(header, expected string) {
 			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
-			req.Header.Set(consts.UIAuthorizationHeader, "Bearer testtoken")
-
-			token := tokenFromHeader(req)
-			Expect(token).To(Equal("testtoken"))
-		})
-
-		It("returns an empty string when the Authorization header is not set", func() {
-			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
-
-			token := tokenFromHeader(req)
-			Expect(token).To(BeEmpty())
-		})
-
-		It("returns an empty string when the Authorization header is not a Bearer token", func() {
-			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
-			req.Header.Set(consts.UIAuthorizationHeader, "Basic testtoken")
-
-			token := tokenFromHeader(req)
-			Expect(token).To(BeEmpty())
-		})
-
-		It("returns an empty string when the Bearer token is too short", func() {
-			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
-			req.Header.Set(consts.UIAuthorizationHeader, "Bearer")
-
-			token := tokenFromHeader(req)
-			Expect(token).To(BeEmpty())
-		})
-	})
+			req.Header.Set(consts.UIAuthorizationHeader, header)
+			Expect(tokenFromHeader(req)).To(Equal(expected))
+		},
+		Entry("Bearer token", "Bearer testtoken", "testtoken"),
+		Entry("header not set", "", ""),
+		Entry("not a Bearer token", "Basic testtoken", ""),
+		Entry("Bearer token too short", "Bearer", ""),
+	)
 
 	Describe("validateIPAgainstList", func() {
 		Context("when provided with empty inputs", func() {
@@ -500,10 +481,61 @@ var _ = Describe("Auth", func() {
 			Expect(u.IsAdmin).To(BeFalse())
 		})
 
+		It("makes only one of two concurrent first logins an admin", func() {
+			slow := persistencetest.Stub(ds, persistencetest.Repos{User: func(r model.UserRepository) model.UserRepository {
+				return slowCountUsers{r}
+			}})
+			var wg sync.WaitGroup
+			for _, name := range []string{"racer-a", "racer-b"} {
+				wg.Go(func() {
+					defer GinkgoRecover()
+					r := req.Clone(req.Context())
+					r.Header.Set("Remote-User", name)
+					Expect(handleLoginFromHeaders(slow, r)).ToNot(BeNil())
+				})
+			}
+			wg.Wait()
+
+			users, err := ds.User().GetAll(ctx)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(users).To(HaveLen(2))
+			Expect(users).To(ContainElement(HaveField("IsAdmin", BeTrue())))
+			Expect(users).To(ContainElement(HaveField("IsAdmin", BeFalse())))
+		})
+
+		It("creates no user when counting users fails", func() {
+			Expect(ds.User().Put(ctx, &model.User{UserName: "admin", NewPassword: "pw", IsAdmin: true})).To(Succeed())
+			req.Header.Set("Remote-User", "newbie")
+
+			failing := withUserErrors(ds, userErrors{countAll: errors.New("db is down")})
+			Expect(handleLoginFromHeaders(failing, req)).To(BeNil())
+
+			_, err := ds.User().FindByUsername(ctx, "newbie")
+			Expect(err).To(MatchError(model.ErrNotFound))
+		})
+
 		It("logs in when a link on another site opened the page", func() {
 			req.Header.Set("Remote-User", "firstuser")
 			req.Header.Set("Sec-Fetch-Site", "cross-site")
 			Expect(handleLoginFromHeaders(ds, req)).ToNot(BeNil())
+		})
+
+		When("AutoCreateUsers is off", func() {
+			BeforeEach(func() {
+				conf.Update(func(c *conf.Options) { c.AutoCreateUsers = false })
+			})
+
+			It("refuses an unknown user, even the first one", func() {
+				req.Header.Set("Remote-User", "newbie")
+				Expect(handleLoginFromHeaders(ds, req)).To(BeNil())
+				Expect(ds.User().CountAll(ctx)).To(BeZero())
+			})
+
+			It("still logs in an existing user", func() {
+				Expect(ds.User().Put(ctx, &model.User{UserName: "jane", NewPassword: "pw"})).To(Succeed())
+				req.Header.Set("Remote-User", "jane")
+				Expect(handleLoginFromHeaders(ds, req)).To(HaveKeyWithValue("username", "jane"))
+			})
 		})
 	})
 
@@ -645,3 +677,12 @@ var _ = Describe("Auth", func() {
 		})
 	})
 })
+
+type slowCountUsers struct{ model.UserRepository }
+
+// CountAll holds its transaction open after counting, so an unlocked count would interleave with the other racer.
+func (u slowCountUsers) CountAll(ctx context.Context, opts ...model.QueryOptions) (int64, error) {
+	n, err := u.UserRepository.CountAll(ctx, opts...)
+	time.Sleep(50 * time.Millisecond)
+	return n, err
+}

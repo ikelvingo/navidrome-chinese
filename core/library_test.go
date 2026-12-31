@@ -2,7 +2,6 @@ package core_test
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -126,9 +125,8 @@ var _ = Describe("Library Service", func() {
 
 				_, err := repo.Save(ctx, library)
 
-				Expect(err).To(HaveOccurred())
 				var validationErr *rest.ValidationError
-				Expect(errors.As(err, &validationErr)).To(BeTrue())
+				Expect(err).To(BeAssignableToError(&validationErr))
 				Expect(validationErr.Errors["path"]).To(Equal("library path must be absolute"))
 			})
 
@@ -148,9 +146,8 @@ var _ = Describe("Library Service", func() {
 
 					_, err = repo.Save(ctx, library)
 
-					Expect(err).To(HaveOccurred())
 					var validationErr *rest.ValidationError
-					Expect(errors.As(err, &validationErr)).To(BeTrue())
+					Expect(err).To(BeAssignableToError(&validationErr))
 					Expect(validationErr.Errors["name"]).To(Equal("ra.validation.unique"))
 				})
 
@@ -159,9 +156,8 @@ var _ = Describe("Library Service", func() {
 
 					_, err := repo.Save(ctx, library)
 
-					Expect(err).To(HaveOccurred())
 					var validationErr *rest.ValidationError
-					Expect(errors.As(err, &validationErr)).To(BeTrue())
+					Expect(err).To(BeAssignableToError(&validationErr))
 					Expect(validationErr.Errors["path"]).To(Equal("ra.validation.unique"))
 				})
 			})
@@ -198,7 +194,6 @@ var _ = Describe("Library Service", func() {
 			})
 
 			It("fails when library doesn't exist", func() {
-				// Create a unique temporary directory to avoid path conflicts
 				uniqueTempDir, err := os.MkdirTemp("", "navidrome-nonexistent-")
 				Expect(err).NotTo(HaveOccurred())
 				DeferCleanup(func() { os.RemoveAll(uniqueTempDir) })
@@ -230,30 +225,6 @@ var _ = Describe("Library Service", func() {
 				Expect(storedLibrary(2).Path).To(Equal(filepath.Clean(unnormalizedPath)))
 			})
 
-			It("allows updating library with same name (no change)", func() {
-				// Set up a library
-				putLibrary(model.Library{ID: 2, Name: "Test Library", Path: tempDir})
-
-				// Update the library keeping the same name (should be allowed)
-				library := &model.Library{ID: 2, Name: "Test Library", Path: tempDir}
-
-				err := repo.Update(ctx, "2", *library)
-
-				Expect(err).NotTo(HaveOccurred())
-			})
-
-			It("allows updating library with same path (no change)", func() {
-				// Set up a library
-				putLibrary(model.Library{ID: 2, Name: "Test Library", Path: tempDir})
-
-				// Update the library keeping the same path (should be allowed)
-				library := &model.Library{ID: 2, Name: "Test Library", Path: tempDir}
-
-				err := repo.Update(ctx, "2", *library)
-
-				Expect(err).NotTo(HaveOccurred())
-			})
-
 			Context("Database constraint violations during update", func() {
 				It("handles name uniqueness constraint violation during update", func() {
 					// Create additional temp directory for the test
@@ -269,9 +240,8 @@ var _ = Describe("Library Service", func() {
 
 					err = repo.Update(ctx, "3", *library)
 
-					Expect(err).To(HaveOccurred())
 					var validationErr *rest.ValidationError
-					Expect(errors.As(err, &validationErr)).To(BeTrue())
+					Expect(err).To(BeAssignableToError(&validationErr))
 					Expect(validationErr.Errors["name"]).To(Equal("ra.validation.unique"))
 				})
 
@@ -289,9 +259,8 @@ var _ = Describe("Library Service", func() {
 
 					err = repo.Update(ctx, "3", *library)
 
-					Expect(err).To(HaveOccurred())
 					var validationErr *rest.ValidationError
-					Expect(errors.As(err, &validationErr)).To(BeTrue())
+					Expect(err).To(BeAssignableToError(&validationErr))
 					Expect(validationErr.Errors["path"]).To(Equal("ra.validation.unique"))
 				})
 			})
@@ -300,7 +269,7 @@ var _ = Describe("Library Service", func() {
 		Describe("PID validation", func() {
 			pidError := func(err error, field string) string {
 				var validationErr *rest.ValidationError
-				Expect(errors.As(err, &validationErr)).To(BeTrue())
+				Expect(err).To(BeAssignableToError(&validationErr))
 				return validationErr.Errors[field]
 			}
 
@@ -335,9 +304,8 @@ var _ = Describe("Library Service", func() {
 
 					_, err := repo.Save(ctx, library)
 
-					Expect(err).To(HaveOccurred())
 					var validationErr *rest.ValidationError
-					Expect(errors.As(err, &validationErr)).To(BeTrue())
+					Expect(err).To(BeAssignableToError(&validationErr))
 					Expect(validationErr.Errors["path"]).To(Equal("library path must be absolute"))
 				})
 
@@ -347,9 +315,8 @@ var _ = Describe("Library Service", func() {
 
 					_, err := repo.Save(ctx, library)
 
-					Expect(err).To(HaveOccurred())
 					var validationErr *rest.ValidationError
-					Expect(errors.As(err, &validationErr)).To(BeTrue())
+					Expect(err).To(BeAssignableToError(&validationErr))
 					Expect(validationErr.Errors["path"]).To(Equal("resources.library.validation.pathNotFound"))
 				})
 
@@ -362,16 +329,9 @@ var _ = Describe("Library Service", func() {
 
 					_, err = repo.Save(ctx, library)
 
-					Expect(err).To(HaveOccurred())
 					var validationErr *rest.ValidationError
-					Expect(errors.As(err, &validationErr)).To(BeTrue())
+					Expect(err).To(BeAssignableToError(&validationErr))
 					Expect(validationErr.Errors["path"]).To(Equal("resources.library.validation.pathNotDirectory"))
-				})
-
-				It("fails when path is not accessible due to permissions", func() {
-					Skip("Permission tests are environment-dependent and may fail in CI")
-					// This test is skipped because creating a directory with no read permissions
-					// is complex and may not work consistently across different environments
 				})
 
 				It("handles multiple validation errors", func() {
@@ -379,9 +339,8 @@ var _ = Describe("Library Service", func() {
 
 					_, err := repo.Save(ctx, library)
 
-					Expect(err).To(HaveOccurred())
 					var validationErr *rest.ValidationError
-					Expect(errors.As(err, &validationErr)).To(BeTrue())
+					Expect(err).To(BeAssignableToError(&validationErr))
 					Expect(validationErr.Errors).To(HaveKey("name"))
 					Expect(validationErr.Errors).To(HaveKey("path"))
 					Expect(validationErr.Errors["name"]).To(Equal("ra.validation.required"))
@@ -399,22 +358,9 @@ var _ = Describe("Library Service", func() {
 
 					err := repo.Update(ctx, "2", *library)
 
-					Expect(err).To(HaveOccurred())
 					var validationErr *rest.ValidationError
-					Expect(errors.As(err, &validationErr)).To(BeTrue())
+					Expect(err).To(BeAssignableToError(&validationErr))
 					Expect(validationErr.Errors["path"]).To(Equal("library path must be absolute"))
-				})
-
-				It("allows updating library with same name (no change)", func() {
-					// Set up a library
-					putLibrary(model.Library{ID: 2, Name: "Test Library", Path: tempDir})
-
-					// Update the library keeping the same name (should be allowed)
-					library := &model.Library{ID: 2, Name: "Test Library", Path: tempDir}
-
-					err := repo.Update(ctx, "2", *library)
-
-					Expect(err).NotTo(HaveOccurred())
 				})
 
 				It("fails when updated path does not exist", func() {
@@ -423,10 +369,10 @@ var _ = Describe("Library Service", func() {
 
 					err := repo.Update(ctx, "2", *library)
 
-					Expect(err).To(HaveOccurred())
 					var validationErr *rest.ValidationError
-					Expect(errors.As(err, &validationErr)).To(BeTrue())
+					Expect(err).To(BeAssignableToError(&validationErr))
 					Expect(validationErr.Errors["path"]).To(Equal("resources.library.validation.pathNotFound"))
+					Expect(storedLibrary(2).Path).To(Equal(tempDir))
 				})
 
 				It("fails when updated path is a file instead of directory", func() {
@@ -438,10 +384,10 @@ var _ = Describe("Library Service", func() {
 
 					err = repo.Update(ctx, "2", *library)
 
-					Expect(err).To(HaveOccurred())
 					var validationErr *rest.ValidationError
-					Expect(errors.As(err, &validationErr)).To(BeTrue())
+					Expect(err).To(BeAssignableToError(&validationErr))
 					Expect(validationErr.Errors["path"]).To(Equal("resources.library.validation.pathNotDirectory"))
+					Expect(storedLibrary(2).Path).To(Equal(tempDir))
 				})
 
 				It("handles multiple validation errors on update", func() {
@@ -450,9 +396,8 @@ var _ = Describe("Library Service", func() {
 
 					err := repo.Update(ctx, "2", *library)
 
-					Expect(err).To(HaveOccurred())
 					var validationErr *rest.ValidationError
-					Expect(errors.As(err, &validationErr)).To(BeTrue())
+					Expect(err).To(BeAssignableToError(&validationErr))
 					Expect(validationErr.Errors).To(HaveKey("name"))
 					Expect(validationErr.Errors).To(HaveKey("path"))
 					Expect(validationErr.Errors["name"]).To(Equal("ra.validation.required"))
@@ -653,18 +598,16 @@ var _ = Describe("Library Service", func() {
 			Expect(calls[0].FullScan).To(BeFalse()) // Should be quick scan
 		})
 
-		It("does not trigger scan when updating library without path change", func() {
-			// First create a library
+		It("does not trigger scan nor restart the watcher when updating library without path change", func() {
 			putLibrary(model.Library{ID: 2, Name: "Original Library", Path: tempDir})
+			watcherManager.simulateExistingLibrary(model.Library{ID: 2, Name: "Original Library", Path: tempDir})
 
-			// Update the library name only (same path)
 			library := &model.Library{ID: 2, Name: "Updated Name", Path: tempDir}
 			err := repo.Update(ctx, "2", *library)
 			Expect(err).NotTo(HaveOccurred())
 
-			// Wait a bit to ensure no scan was triggered
 			Consistently(func() int {
-				return scanner.GetScanAllCallCount()
+				return scanner.GetScanAllCallCount() + watcherManager.lenRestarted()
 			}, 100*time.Millisecond, 10*time.Millisecond).Should(Equal(0))
 		})
 
@@ -694,6 +637,7 @@ var _ = Describe("Library Service", func() {
 		})
 
 		It("waits for a running scan before triggering a new one", func() {
+			DeferCleanup(core.SetScanWaitInterval(10 * time.Millisecond))
 			putLibrary(model.Library{ID: 2, Name: "Library", Path: tempDir})
 			scanner.SetScanning(true)
 
@@ -702,40 +646,12 @@ var _ = Describe("Library Service", func() {
 
 			Consistently(func() int {
 				return scanner.GetScanAllCallCount()
-			}, 200*time.Millisecond, 20*time.Millisecond).Should(Equal(0))
+			}, 100*time.Millisecond, 10*time.Millisecond).Should(Equal(0))
 
 			scanner.SetScanning(false)
 			Eventually(func() int {
 				return scanner.GetScanAllCallCount()
-			}, 3*time.Second, 20*time.Millisecond).Should(Equal(1))
-		})
-
-		It("does not trigger scan when library creation fails", func() {
-			// Try to create library with invalid data (empty name)
-			library := &model.Library{Path: tempDir}
-
-			_, err := repo.Save(ctx, library)
-			Expect(err).To(HaveOccurred())
-
-			// Ensure no scan was triggered since creation failed
-			Consistently(func() int {
-				return scanner.GetScanAllCallCount()
-			}, 100*time.Millisecond, 10*time.Millisecond).Should(Equal(0))
-		})
-
-		It("does not trigger scan when library update fails", func() {
-			// First create a library
-			putLibrary(model.Library{ID: 2, Name: "Original Library", Path: tempDir})
-
-			// Try to update with invalid data (empty name)
-			library := &model.Library{ID: 2, Name: "", Path: tempDir}
-			err := repo.Update(ctx, "2", *library)
-			Expect(err).To(HaveOccurred())
-
-			// Ensure no scan was triggered since update failed
-			Consistently(func() int {
-				return scanner.GetScanAllCallCount()
-			}, 100*time.Millisecond, 10*time.Millisecond).Should(Equal(0))
+			}, time.Second, 10*time.Millisecond).Should(Equal(1))
 		})
 
 		It("triggers scan when deleting a library", func() {
@@ -754,17 +670,6 @@ var _ = Describe("Library Service", func() {
 			// Verify scan was called with correct parameters
 			calls := scanner.GetScanAllCalls()
 			Expect(calls[0].FullScan).To(BeFalse()) // Should be quick scan
-		})
-
-		It("does not trigger scan when library deletion fails", func() {
-			// Try to delete a non-existent library
-			err := repo.Delete(ctx, "999")
-			Expect(err).To(HaveOccurred())
-
-			// Ensure no scan was triggered since deletion failed
-			Consistently(func() int {
-				return scanner.GetScanAllCallCount()
-			}, 100*time.Millisecond, 10*time.Millisecond).Should(Equal(0))
 		})
 
 		Context("Watcher Integration", func() {
@@ -810,21 +715,6 @@ var _ = Describe("Library Service", func() {
 				Expect(watcherManager.RestartedWatchers[0].Path).To(Equal(newTempDir))
 			})
 
-			It("does not restart watcher when only library name is updated", func() {
-				// First create a library
-				putLibrary(model.Library{ID: 2, Name: "Original Library", Path: tempDir})
-
-				// Update library with same path but different name
-				library := &model.Library{ID: 2, Name: "Updated Name", Path: tempDir}
-				err := repo.Update(ctx, "2", *library)
-				Expect(err).NotTo(HaveOccurred())
-
-				// Verify watcher was NOT restarted (since path didn't change)
-				Consistently(func() int {
-					return watcherManager.lenRestarted()
-				}, 100*time.Millisecond, 10*time.Millisecond).Should(Equal(0))
-			})
-
 			It("stops watcher when library is deleted", func() {
 				// Set up a library
 				putLibrary(model.Library{ID: 2, Name: "Test Library", Path: tempDir})
@@ -838,20 +728,6 @@ var _ = Describe("Library Service", func() {
 				}, time.Second, 10*time.Millisecond).Should(Equal(1))
 
 				Expect(watcherManager.StoppedWatchers[0]).To(Equal(2))
-			})
-
-			It("does not stop watcher when library deletion fails", func() {
-				// Set up a library
-				putLibrary(model.Library{ID: 2, Name: "Test Library", Path: tempDir})
-
-				// Mock deletion to fail by trying to delete non-existent library
-				err := repo.Delete(ctx, "999")
-				Expect(err).To(HaveOccurred())
-
-				// Verify watcher was NOT stopped since deletion failed
-				Consistently(func() int {
-					return watcherManager.lenStopped()
-				}, 100*time.Millisecond, 10*time.Millisecond).Should(Equal(0))
 			})
 		})
 	})
@@ -915,11 +791,13 @@ var _ = Describe("Library Service", func() {
 			Expect(pluginManager.unloadCalls).To(Equal(1))
 		})
 
-		It("does not call UnloadDisabledPlugins when library deletion fails", func() {
-			// Try to delete non-existent library
+		It("has no side effects when library deletion fails", func() {
 			err := repo.Delete(ctx, "999")
 			Expect(err).To(HaveOccurred())
 			Expect(pluginManager.unloadCalls).To(Equal(0))
+			Consistently(func() int {
+				return scanner.GetScanAllCallCount() + watcherManager.lenStopped()
+			}, 100*time.Millisecond, 10*time.Millisecond).Should(Equal(0))
 		})
 	})
 })

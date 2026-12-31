@@ -9,10 +9,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Masterminds/squirrel"
 	"github.com/navidrome/navidrome/conf"
 	"github.com/navidrome/navidrome/core/agents"
 	"github.com/navidrome/navidrome/core/matcher"
+	"github.com/navidrome/navidrome/db/sqlb"
 	"github.com/navidrome/navidrome/log"
 	"github.com/navidrome/navidrome/model"
 	"github.com/navidrome/navidrome/server/events"
@@ -25,6 +25,7 @@ import (
 
 const (
 	maxSimilarArtists  = 100
+	maxTopSongs        = 500
 	refreshDelay       = 5 * time.Second
 	refreshTimeout     = 15 * time.Second
 	refreshQueueLength = 2000
@@ -325,6 +326,11 @@ func (e *provider) RefreshInfo(ctx context.Context, kind model.Kind, id string) 
 }
 
 func (e *provider) TopSongs(ctx context.Context, artistName, id string, count int) (model.MediaFiles, error) {
+	// The local agent turns count into a SQL limit, where 0 or less means no limit at all.
+	if count <= 0 {
+		return nil, nil
+	}
+	count = min(count, maxTopSongs)
 	artist, err := e.findArtist(ctx, artistName, id)
 	if err != nil {
 		if errors.Is(err, model.ErrNotFound) {
@@ -544,7 +550,7 @@ func (e *provider) loadArtistsByID(ctx context.Context, similar []agents.Artist)
 		return matches, nil
 	}
 	res, err := e.ds.Artist().GetAll(ctx, model.QueryOptions{
-		Filters: squirrel.Eq{"artist.id": ids},
+		Filters: sqlb.Eq{"artist.id": ids},
 	})
 	if err != nil {
 		return matches, err
@@ -573,7 +579,7 @@ func (e *provider) loadArtistsByMBID(ctx context.Context, similar []agents.Artis
 		return matches, nil
 	}
 	res, err := e.ds.Artist().GetAll(ctx, model.QueryOptions{
-		Filters: squirrel.Eq{"mbz_artist_id": mbids},
+		Filters: sqlb.Eq{"mbz_artist_id": mbids},
 	})
 	if err != nil {
 		return matches, err
@@ -604,11 +610,11 @@ func (e *provider) loadArtistsByName(ctx context.Context, similar []agents.Artis
 	if len(names) == 0 {
 		return matches, nil
 	}
-	clauses := slice.Map(names, func(name string) squirrel.Sqlizer {
-		return squirrel.Like{"artist.name": name}
+	clauses := slice.Map(names, func(name string) sqlb.Sqlizer {
+		return sqlb.Like{"artist.name": name}
 	})
 	res, err := e.ds.Artist().GetAll(ctx, model.QueryOptions{
-		Filters: squirrel.Or(clauses),
+		Filters: sqlb.Or(clauses),
 	})
 	if err != nil {
 		return matches, err
@@ -640,7 +646,7 @@ func (e *provider) findArtist(ctx context.Context, artistName, id string) (*auxA
 	}
 
 	artists, err := e.ds.Artist().GetAll(ctx, model.QueryOptions{
-		Filters: squirrel.Like{"artist.name": artistName},
+		Filters: sqlb.Like{"artist.name": artistName},
 		Max:     1,
 	})
 	if err != nil {
@@ -662,7 +668,7 @@ func (e *provider) loadSimilar(ctx context.Context, artist *auxArtist, count int
 	}
 
 	similar, err := e.ds.Artist().GetAll(ctx, model.QueryOptions{
-		Filters: squirrel.Eq{"artist.id": ids},
+		Filters: sqlb.Eq{"artist.id": ids},
 	})
 	if err != nil {
 		log.Error("Error loading similar artists", "id", artist.ID, "name", artist.Name(), err)

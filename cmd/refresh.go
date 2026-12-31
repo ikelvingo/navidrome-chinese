@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"os"
 
-	. "github.com/Masterminds/squirrel"
 	"github.com/navidrome/navidrome/core/artwork"
 	"github.com/navidrome/navidrome/db"
+	"github.com/navidrome/navidrome/db/sqlb"
 	"github.com/navidrome/navidrome/log"
 	"github.com/navidrome/navidrome/model"
 	"github.com/spf13/cobra"
@@ -87,7 +87,7 @@ func runRefreshArtist() {
 	} else {
 		// Search artist by name
 		artists, err = ds.Artist().GetAll(ctx, model.QueryOptions{
-			Filters: Like{"artist.name": "%" + artistName + "%"},
+			Filters: sqlb.Like{"artist.name": "%" + artistName + "%"},
 		})
 		if err != nil {
 			log.Error("Error searching artists", "name", artistName, err)
@@ -119,7 +119,7 @@ func runRefreshArtist() {
 		// Also refresh albums if requested
 		if refreshAlbums {
 			albums, err := ds.Album().GetAll(ctx, model.QueryOptions{
-				Filters: Eq{"album_artist_id": artist.ID},
+				Filters: sqlb.Eq{"album_artist_id": artist.ID},
 			})
 			if err != nil {
 				log.Error("Error getting albums", "artist", artist.Name, err)

@@ -4,12 +4,13 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"reflect"
 	"strings"
 	"time"
 
-	. "github.com/Masterminds/squirrel"
 	"github.com/deluan/sanitize"
 	"github.com/navidrome/navidrome/core/publicurl"
+	. "github.com/navidrome/navidrome/db/sqlb"
 	"github.com/navidrome/navidrome/log"
 	"github.com/navidrome/navidrome/model"
 	"github.com/navidrome/navidrome/server/subsonic/responses"
@@ -44,6 +45,25 @@ func (api *Router) getSearchParams(r *http.Request) (*searchParams, error) {
 
 type searchFunc[T any] func(ctx context.Context, q string, options ...model.QueryOptions) (T, error)
 
+func callSearch[T any](ctx context.Context, s searchFunc[T], q string, options model.QueryOptions, result *T) func() error {
+	return func() error {
+		// To the repository a Max of 0 or less means no limit, not an empty result.
+		if options.Max <= 0 {
+			return nil
+		}
+		typ := strings.TrimPrefix(reflect.TypeOf(*result).String(), "model.")
+		var err error
+		start := time.Now()
+		*result, err = s(ctx, q, options)
+		if err != nil {
+			log.Error(ctx, "Error searching "+typ, "query", q, "elapsed", time.Since(start), err)
+		} else {
+			log.Trace(ctx, "Search for "+typ+" completed", "query", q, "elapsed", time.Since(start))
+		}
+		return nil
+	}
+}
+
 // searchWithVariants searches every query variant in parallel and merges the
 // results in query order, so a Chinese query returns one stable result set.
 func searchWithVariants[T ~[]E, E any](
@@ -53,15 +73,13 @@ func searchWithVariants[T ~[]E, E any](
 	options model.QueryOptions,
 	merge func([]T) T,
 ) T {
-	if options.Max == 0 {
-		var zero T
+	var zero T
+	if options.Max <= 0 || len(queries) == 0 {
 		return zero
 	}
 	if len(queries) == 1 {
-		result, err := searchFn(ctx, queries[0], options)
-		if err != nil {
-			log.Error(ctx, "Error searching", "query", queries[0], err)
-		}
+		var result T
+		_ = callSearch(ctx, searchFn, queries[0], options, &result)()
 		return result
 	}
 
@@ -76,17 +94,7 @@ func searchWithVariants[T ~[]E, E any](
 	results := make([]T, len(queries))
 	g, gctx := errgroup.WithContext(ctx)
 	for i, query := range queries {
-		g.Go(func() error {
-			start := time.Now()
-			result, err := searchFn(gctx, query, fetchOptions)
-			if err != nil {
-				log.Error(ctx, "Error searching variant", "query", query, "elapsed", time.Since(start), err)
-				return nil
-			}
-			results[i] = result
-			log.Trace(ctx, "Search variant completed", "query", query, "elapsed", time.Since(start))
-			return nil
-		})
+		g.Go(callSearch(gctx, searchFn, query, fetchOptions, &results[i]))
 	}
 	_ = g.Wait()
 	return slicePage(merge(results), offset, options.Max)

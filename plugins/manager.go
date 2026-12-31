@@ -12,13 +12,14 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Masterminds/squirrel"
 	extism "github.com/extism/go-sdk"
 	"github.com/navidrome/navidrome/conf"
 	"github.com/navidrome/navidrome/core/agents"
 	"github.com/navidrome/navidrome/core/lyrics"
+	"github.com/navidrome/navidrome/core/pluginauth"
 	"github.com/navidrome/navidrome/core/scrobbler"
 	"github.com/navidrome/navidrome/core/sonic"
+	"github.com/navidrome/navidrome/db/sqlb"
 	"github.com/navidrome/navidrome/log"
 	"github.com/navidrome/navidrome/model"
 	"github.com/navidrome/navidrome/server/events"
@@ -46,7 +47,7 @@ type PluginMetricsRecorder interface {
 }
 
 // Manager manages loading and lifecycle of WebAssembly plugins.
-// It implements both agents.PluginLoader and scrobbler.PluginLoader interfaces.
+// It implements the PluginLoader interfaces of the agents, scrobbler, lyrics and sonic packages.
 type Manager struct {
 	mu      sync.RWMutex
 	plugins map[string]*plugin
@@ -65,7 +66,7 @@ type Manager struct {
 	// transient is set by LoadPlugins, and nil for a server Start.
 	transient *transientLoad
 
-	// SubsonicAPI host function dependencies (set once before Start, not modified after)
+	// Dependencies, set once before Start and not modified after
 	subsonicRouter SubsonicRouter
 	ds             model.DataStore
 	broker         events.Broker
@@ -268,7 +269,7 @@ func (m *Manager) Stop(ctx context.Context) error {
 }
 
 // PluginNames returns the names of all plugins that implement a particular capability.
-// This is used by both agents and scrobbler systems to discover available plugins.
+// The agents, scrobbler and sonic packages use it to discover available plugins.
 // Capabilities are auto-detected from the plugin's exported functions.
 func (m *Manager) PluginNames(capability string) []string {
 	m.mu.RLock()
@@ -294,6 +295,10 @@ func (m *Manager) LoadScrobbler(name string) (scrobbler.Scrobbler, bool) {
 
 func (m *Manager) LoadLyricsProvider(name string) (lyrics.Provider, bool) {
 	return loadPlugin(m, name, CapabilityLyrics, newLyricsPlugin)
+}
+
+func (m *Manager) LoadAuth(name string) (pluginauth.Provider, bool) {
+	return loadPlugin(m, name, CapabilityAuth, newAuthPlugin)
 }
 
 func (m *Manager) LoadSonicSimilarity(name string) (sonic.Provider, bool) {
@@ -472,6 +477,39 @@ func (m *Manager) UpdatePluginLibraries(ctx context.Context, id, librariesJSON s
 	})
 }
 
+// UpdatePluginAuth updates what the logins of a plugin may do to the users.
+// If the plugin is enabled, it will be reloaded with the new settings.
+func (m *Manager) UpdatePluginAuth(ctx context.Context, id string, linkByUsername, createUsers bool) error {
+	return m.updatePluginSettings(ctx, id, func(p *model.Plugin) {
+		p.LinkByUsername = linkByUsername
+		p.CreateUsers = createUsers
+	})
+}
+
+// UpdatePluginHosts limits the plugin to the hosts in hostsJSON when restrict is true, or blocks all network access
+// if the list is empty. A bad entry is a model.ErrValidation, and saves nothing.
+func (m *Manager) UpdatePluginHosts(ctx context.Context, id, hostsJSON string, restrict bool) error {
+	hosts, err := normalizeAllowedHosts(hostsJSON)
+	if err != nil {
+		return err
+	}
+	return m.updatePluginSettings(ctx, id, func(p *model.Plugin) {
+		p.AllowedHosts = hosts
+		p.RestrictHosts = restrict
+	})
+}
+
+// UpdatePluginSQLiteMaxSize caps the plugin's SQLite database at maxSize bytes, instead of its manifest size.
+// Zero goes back to the manifest size; a negative size is a model.ErrValidation.
+func (m *Manager) UpdatePluginSQLiteMaxSize(ctx context.Context, id string, maxSize int64) error {
+	if maxSize < 0 {
+		return fmt.Errorf("%w: SQLite max size cannot be negative", model.ErrValidation)
+	}
+	return m.updatePluginSettings(ctx, id, func(p *model.Plugin) {
+		p.SQLiteMaxSize = maxSize
+	})
+}
+
 // RescanPlugins triggers a manual rescan of the plugins folder.
 // This synchronizes the database with the filesystem, discovering new plugins,
 // updating changed ones, and removing deleted ones.
@@ -486,8 +524,8 @@ func (m *Manager) RescanPlugins(ctx context.Context) error {
 
 // updatePluginSettings is a common implementation for updating plugin settings.
 // The updateFn is called to apply the specific field updates to the plugin.
-// If the plugin is enabled, it will be reloaded. If users permission is required
-// but no longer satisfied, the plugin will be disabled.
+// If the plugin is enabled, it will be reloaded. If a required users or library
+// permission is no longer satisfied, the plugin will be disabled.
 func (m *Manager) updatePluginSettings(ctx context.Context, id string, updateFn func(*model.Plugin)) error {
 	if m.ds == nil {
 		return errors.New("datastore not configured")
@@ -578,10 +616,8 @@ func (m *Manager) unloadPlugin(ctx context.Context, name string) error {
 		log.Error(ctx, "Error during plugin cleanup", "plugin", name, err)
 	}
 
-	// Close the compiled plugin outside the lock with a grace period
-	// to allow in-flight requests to complete
+	// Close runs outside the lock. It does not wait for in-flight calls.
 	if plugin.compiled != nil {
-		// Use a brief timeout for cleanup
 		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		if err := plugin.compiled.Close(closeCtx); err != nil {
@@ -608,7 +644,7 @@ func (m *Manager) UnloadDisabledPlugins(ctx context.Context) {
 
 	// Get all disabled plugins from the database
 	plugins, err := repo.GetAll(adminCtx, model.QueryOptions{
-		Filters: squirrel.Eq{"enabled": false},
+		Filters: sqlb.Eq{"enabled": false},
 	})
 	if err != nil {
 		log.Error(ctx, "Failed to get disabled plugins", err)

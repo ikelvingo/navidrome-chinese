@@ -26,6 +26,9 @@ type serviceContext struct {
 	config      map[string]string
 	users       userAccess
 	libraries   libraryAccess
+	hostLimit   hostLimit
+	// sqliteMaxSize is the admin cap on the SQLite database, 0 for none
+	sqliteMaxSize int64
 }
 
 // hostServiceEntry defines a host service for table-driven registration.
@@ -67,7 +70,7 @@ var hostServices = []hostServiceEntry{
 		hasPermission: func(p *Permissions) bool { return p != nil && p.Websocket != nil },
 		create: func(ctx *serviceContext) ([]extism.HostFunction, io.Closer, error) {
 			perm := ctx.permissions.Websocket
-			service := newWebSocketService(ctx.manager.lifecycleCtx(), ctx.pluginName, ctx.manager, perm)
+			service := newWebSocketService(ctx.manager.lifecycleCtx(), ctx.pluginName, ctx.manager, perm, ctx.hostLimit)
 			return host.RegisterWebSocketHostFunctions(service), service, nil
 		},
 	},
@@ -109,6 +112,17 @@ var hostServices = []hostServiceEntry{
 		},
 	},
 	{
+		name:          "SQLite",
+		hasPermission: func(p *Permissions) bool { return p != nil && p.Sqlite != nil },
+		create: func(ctx *serviceContext) ([]extism.HostFunction, io.Closer, error) {
+			service, err := newSQLiteService(ctx.manager.lifecycleCtx(), ctx.pluginName, ctx.permissions.Sqlite, ctx.sqliteMaxSize)
+			if err != nil {
+				return nil, nil, err
+			}
+			return host.RegisterSQLiteHostFunctions(service), service, nil
+		},
+	},
+	{
 		name:          "Users",
 		hasPermission: func(p *Permissions) bool { return p != nil && p.Users != nil },
 		create: func(ctx *serviceContext) ([]extism.HostFunction, io.Closer, error) {
@@ -134,7 +148,7 @@ var hostServices = []hostServiceEntry{
 		hasPermission: func(p *Permissions) bool { return p != nil && p.Http != nil },
 		create: func(ctx *serviceContext) ([]extism.HostFunction, io.Closer, error) {
 			perm := ctx.permissions.Http
-			service := newHTTPService(ctx.pluginName, perm)
+			service := newHTTPService(ctx.pluginName, perm, ctx.hostLimit)
 			return host.RegisterHTTPHostFunctions(service), service, nil
 		},
 	},
@@ -177,7 +191,7 @@ var hostServices = []hostServiceEntry{
 
 // extractManifest reads manifest from an .ndp package and computes its SHA-256 hash.
 // This is a lightweight operation used for plugin discovery and change detection.
-// Unlike the old implementation, this does NOT compile the wasm - just reads the manifest JSON.
+// It does not compile the wasm.
 func (m *Manager) extractManifest(ndpPath string) (*PluginMetadata, error) {
 	if m.stopped.Load() {
 		return nil, errors.New("manager is stopped")
@@ -320,6 +334,11 @@ func (m *Manager) loadPluginWithConfig(p *model.Plugin) error {
 	}
 	libraries := newLibraryAccess(allowedLibraries, p.AllLibraries)
 
+	limit, err := newHostLimit(p.AllowedHosts, p.RestrictHosts)
+	if err != nil {
+		return err
+	}
+
 	// Open the .ndp package to get manifest and wasm bytes
 	pkg, err := openPackage(p.Path)
 	if err != nil {
@@ -328,14 +347,14 @@ func (m *Manager) loadPluginWithConfig(p *model.Plugin) error {
 
 	pluginManifest := buildExtismManifest(pkg, pluginConfig)
 
-	// Configure filesystem access for library permission, applied per instance
+	// Filesystem access for the library and storage permissions, applied per instance
 	var fsConfig wazero.FSConfig
 	if pkg.Manifest.HasLibraryFilesystemPermission() || pkg.Manifest.HasStoragePermission() {
 		mounts := []mount{}
 
 		if pkg.Manifest.HasLibraryFilesystemPermission() {
 			adminCtx := adminContext(ctx)
-			allLibs, err := m.ds.Library().GetAll(adminCtx)
+			allLibs, err := m.ds.Library().GetAll(adminCtx, model.QueryOptions{Sort: "id"})
 			if err != nil {
 				return fmt.Errorf("failed to get libraries for filesystem access: %w", err)
 			}
@@ -369,12 +388,14 @@ func (m *Manager) loadPluginWithConfig(p *model.Plugin) error {
 	}()
 
 	svcCtx := &serviceContext{
-		pluginName:  p.ID,
-		manager:     m,
-		permissions: pkg.Manifest.Permissions,
-		config:      pluginConfig,
-		users:       users,
-		libraries:   libraries,
+		pluginName:    p.ID,
+		manager:       m,
+		permissions:   pkg.Manifest.Permissions,
+		config:        pluginConfig,
+		users:         users,
+		libraries:     libraries,
+		hostLimit:     limit,
+		sqliteMaxSize: p.SQLiteMaxSize,
 	}
 	for _, entry := range hostServices {
 		if entry.hasPermission(pkg.Manifest.Permissions) {
@@ -422,18 +443,20 @@ func (m *Manager) loadPluginWithConfig(p *model.Plugin) error {
 
 	streams := newStreamTable()
 	loadedPlugin := &plugin{
-		name:         p.ID,
-		path:         p.Path,
-		manifest:     pkg.Manifest,
-		compiled:     compiled,
-		capabilities: capabilities,
-		closers:      append(closers, streams),
-		metrics:      m.metrics,
-		users:        users,
-		libraries:    libraries,
-		fsConfig:     fsConfig,
-		lyricsSem:    make(chan struct{}, maxConcurrentLyricsCalls),
-		streams:      streams,
+		name:           p.ID,
+		path:           p.Path,
+		manifest:       pkg.Manifest,
+		compiled:       compiled,
+		capabilities:   capabilities,
+		closers:        append(closers, streams),
+		metrics:        m.metrics,
+		users:          users,
+		libraries:      libraries,
+		linkByUsername: p.LinkByUsername,
+		createUsers:    p.CreateUsers,
+		fsConfig:       fsConfig,
+		lyricsSem:      make(chan struct{}, maxConcurrentLyricsCalls),
+		streams:        streams,
 	}
 	m.mu.Lock()
 	m.plugins[p.ID] = loadedPlugin
@@ -489,7 +512,7 @@ func parsePluginConfig(configJSON string) (map[string]string, error) {
 var extismMaxMemoryPages uint32
 
 // buildExtismManifest describes the plugin to extism. It must never set AllowedPaths (extism would replace our
-// jailed FSConfig) nor AllowedHosts (extism's http_request has no SSRF guard; plugins must use host.HTTPSend).
+// jailed FSConfig) nor AllowedHosts (extism's http_request has no SSRF guard; plugins must use the HTTP host service).
 func buildExtismManifest(pkg *ndpPackage, pluginConfig map[string]string) extism.Manifest {
 	m := extism.Manifest{
 		Wasm:   []extism.Wasm{extism.WasmData{Data: pkg.WasmBytes, Name: "main"}},

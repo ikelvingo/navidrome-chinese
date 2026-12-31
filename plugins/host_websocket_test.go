@@ -1,21 +1,16 @@
 package plugins
 
 import (
-	"crypto/sha256"
-
-	"encoding/hex"
 	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 
 	"github.com/gorilla/websocket"
 	"github.com/navidrome/navidrome/conf"
-	"github.com/navidrome/navidrome/model"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
@@ -32,18 +27,6 @@ var _ = Describe("WebSocketService", Ordered, func() {
 		tmpDir, err = os.MkdirTemp("", "websocket-test-*")
 		Expect(err).ToNot(HaveOccurred())
 
-		// Copy the test-websocket plugin
-		srcPath := filepath.Join(testdataDir, "test-websocket"+PackageExtension)
-		destPath := filepath.Join(tmpDir, "test-websocket"+PackageExtension)
-		data, err := os.ReadFile(srcPath)
-		Expect(err).ToNot(HaveOccurred())
-		err = os.WriteFile(destPath, data, 0600)
-		Expect(err).ToNot(HaveOccurred())
-
-		// Compute SHA256 for the plugin
-		hash := sha256.Sum256(data)
-		hashHex := hex.EncodeToString(hash[:])
-
 		// Setup config
 		DeferCleanup(conf.SnapshotConfig())
 		conf.Update(func(c *conf.Options) {
@@ -52,12 +35,7 @@ var _ = Describe("WebSocketService", Ordered, func() {
 			c.Plugins.AutoReload = false
 		})
 
-		dataStore := newTestDataStore(model.Plugin{
-			ID:      "test-websocket",
-			Path:    destPath,
-			SHA256:  hashHex,
-			Enabled: true,
-		})
+		dataStore := newTestDataStore(installTestPlugins(tmpDir, "test-websocket"+PackageExtension)...)
 
 		// Create and start manager
 		manager = &Manager{
@@ -85,15 +63,16 @@ var _ = Describe("WebSocketService", Ordered, func() {
 		testService.closeAllConnections()
 	})
 
+	allowServer := func(ts *httptest.Server) {
+		u, err := url.Parse(ts.URL)
+		Expect(err).ToNot(HaveOccurred())
+		testService.requiredHosts = append(testService.requiredHosts, u.Hostname())
+	}
+
 	Describe("Plugin Loading", func() {
 		It("should detect WebSocket capability", func() {
 			names := manager.PluginNames(string(CapabilityWebSocket))
 			Expect(names).To(ContainElement("test-websocket"))
-		})
-
-		It("should register WebSocket service for plugin", func() {
-			service := findWebSocketService(manager, "test-websocket")
-			Expect(service).ToNot(BeNil())
 		})
 	})
 
@@ -179,15 +158,7 @@ var _ = Describe("WebSocketService", Ordered, func() {
 				}
 			}))
 
-			// Add the server's host to allowed hosts for testing
-			// Since the implementation strips port before matching, we need to add
-			// the host without port
-			serverURL := strings.TrimPrefix(wsServer.URL, "http://")
-			hostOnly := serverURL
-			if before, _, ok := strings.CutLast(serverURL, ":"); ok {
-				hostOnly = before
-			}
-			testService.requiredHosts = append(testService.requiredHosts, hostOnly)
+			allowServer(wsServer)
 		})
 
 		AfterEach(func() {
@@ -320,12 +291,7 @@ var _ = Describe("WebSocketService", Ordered, func() {
 				}
 			}))
 
-			serverURL := strings.TrimPrefix(wsServer.URL, "http://")
-			hostOnly := serverURL
-			if before, _, ok := strings.CutLast(serverURL, ":"); ok {
-				hostOnly = before
-			}
-			testService.requiredHosts = append(testService.requiredHosts, hostOnly)
+			allowServer(wsServer)
 		})
 
 		AfterEach(func() {
@@ -424,12 +390,7 @@ var _ = Describe("WebSocketService", Ordered, func() {
 				}
 			}))
 
-			serverURL := strings.TrimPrefix(wsServer.URL, "http://")
-			hostOnly := serverURL
-			if before, _, ok := strings.CutLast(serverURL, ":"); ok {
-				hostOnly = before
-			}
-			testService.requiredHosts = append(testService.requiredHosts, hostOnly)
+			allowServer(wsServer)
 		})
 
 		AfterEach(func() {
@@ -525,6 +486,12 @@ var _ = Describe("WebSocketService", Ordered, func() {
 			Expect(err).To(MatchError(ContainSubstring("private/loopback")))
 		})
 
+		It("blocks a loopback IP whose zone matches a wildcard entry", func() {
+			testService.requiredHosts = []string{"*.example.com"}
+			_, err := testService.Connect(GinkgoT().Context(), "ws://[::ffff:127.0.0.1%25x.example.com]:"+serverPort(), nil, "")
+			Expect(err).To(MatchError(ContainSubstring("not allowed")))
+		})
+
 		It("allows loopback when a CIDR entry covers it", func() {
 			testService.requiredHosts = []string{"127.0.0.0/8"}
 			_, err := testService.Connect(GinkgoT().Context(), "ws://127.0.0.1:"+serverPort(), nil, "")
@@ -536,6 +503,37 @@ var _ = Describe("WebSocketService", Ordered, func() {
 			_, err := testService.Connect(GinkgoT().Context(), "ws://localhost.:"+serverPort(), nil, "")
 			Expect(err).ToNot(HaveOccurred())
 		})
+	})
+
+	Describe("Host limit set by the admin", func() {
+		connect := func(limit hostLimit) error {
+			upgrader := websocket.Upgrader{}
+			wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if conn, err := upgrader.Upgrade(w, r, nil); err == nil {
+					_, _, _ = conn.ReadMessage()
+				}
+			}))
+			DeferCleanup(wsServer.Close)
+			ctx := GinkgoT().Context()
+			svc := newWebSocketService(ctx, "test-websocket", manager, &WebSocketPermission{RequiredHosts: []string{"*"}}, limit)
+			DeferCleanup(svc.Close)
+			_, err := svc.Connect(ctx, strings.Replace(wsServer.URL, "http", "ws", 1), nil, "")
+			return err
+		}
+
+		DescribeTable("allows", func(limit hostLimit) {
+			Expect(connect(limit)).To(Succeed())
+		},
+			Entry("a listed host", hostLimit{true, []string{"127.0.0.1"}}),
+			Entry("every manifest host when the limit is off", hostLimit{false, []string{"example.com"}}),
+		)
+
+		DescribeTable("blocks", func(limit hostLimit) {
+			Expect(connect(limit)).To(MatchError(ContainSubstring(notInAllowedHosts)))
+		},
+			Entry("a host that is not listed", hostLimit{true, []string{"example.com"}}),
+			Entry("every host when the list is empty", hostLimit{true, nil}),
+		)
 	})
 
 	Describe("Plugin Unload", func() {
@@ -559,15 +557,10 @@ var _ = Describe("WebSocketService", Ordered, func() {
 			}))
 			defer wsServer.Close()
 
-			serverURL := strings.TrimPrefix(wsServer.URL, "http://")
-			hostOnly := serverURL
-			if before, _, ok := strings.CutLast(serverURL, ":"); ok {
-				hostOnly = before
-			}
-			testService.requiredHosts = append(testService.requiredHosts, hostOnly)
+			allowServer(wsServer)
 
 			ctx := GinkgoT().Context()
-			wsURL := "ws://" + serverURL
+			wsURL := "ws://" + strings.TrimPrefix(wsServer.URL, "http://")
 
 			// Create multiple connections
 			_, err := testService.Connect(ctx, wsURL, nil, "unload-conn-1")
@@ -580,6 +573,76 @@ var _ = Describe("WebSocketService", Ordered, func() {
 			err = testService.Close()
 			Expect(err).ToNot(HaveOccurred())
 			Expect(testService.getConnectionCount()).To(Equal(0))
+		})
+
+		It("closes a connection whose handshake ends after the unload", func() {
+			ctx := GinkgoT().Context()
+			svc := newWebSocketService(ctx, "test-websocket", manager, &WebSocketPermission{RequiredHosts: []string{"*"}}, hostLimit{})
+			peerClosed := make(chan error, 1)
+			upgrader := websocket.Upgrader{}
+			wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = svc.Close() // the plugin is unloaded while Connect waits for the handshake
+				if conn, err := upgrader.Upgrade(w, r, nil); err == nil {
+					_, _, err = conn.ReadMessage()
+					peerClosed <- err
+				}
+			}))
+			DeferCleanup(wsServer.Close)
+			DeferCleanup(svc.Close)
+
+			_, err := svc.Connect(ctx, strings.Replace(wsServer.URL, "http", "ws", 1), nil, "")
+			Expect(err).To(MatchError(ContainSubstring("unloaded")))
+			Eventually(peerClosed).Should(Receive(HaveOccurred()))
+		})
+
+		It("rejects a connection ID that was taken during the handshake", func() {
+			ctx := GinkgoT().Context()
+			svc := newWebSocketService(ctx, "test-websocket", manager, &WebSocketPermission{RequiredHosts: []string{"*"}}, hostLimit{})
+			peerClosed := make(chan error, 1)
+			upgrader := websocket.Upgrader{}
+			var wsURL string
+			wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				first := r.Header.Get("X-Second") == ""
+				if first { // a second Connect takes the ID while the first waits for the handshake
+					_, _ = svc.Connect(ctx, wsURL, map[string]string{"X-Second": "1"}, "same-id")
+				}
+				conn, err := upgrader.Upgrade(w, r, nil)
+				if err == nil && first {
+					_, _, err = conn.ReadMessage()
+					peerClosed <- err
+				}
+			}))
+			DeferCleanup(wsServer.Close)
+			DeferCleanup(svc.Close)
+			wsURL = strings.Replace(wsServer.URL, "http", "ws", 1)
+
+			_, err := svc.Connect(ctx, wsURL, nil, "same-id")
+			Expect(err).To(MatchError(ContainSubstring("already exists")))
+			Eventually(peerClosed).Should(Receive(HaveOccurred()))
+		})
+
+		It("closes a connection that reuses the ID of a closed one", func() {
+			ctx := GinkgoT().Context()
+			svc := newWebSocketService(ctx, "test-websocket", manager, &WebSocketPermission{RequiredHosts: []string{"*"}}, hostLimit{})
+			peerClosed := make(chan error, 1)
+			upgrader := websocket.Upgrader{}
+			wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if conn, err := upgrader.Upgrade(w, r, nil); err == nil {
+					_, _, err = conn.ReadMessage()
+					peerClosed <- err
+				}
+			}))
+			DeferCleanup(wsServer.Close)
+			DeferCleanup(svc.Close)
+
+			_, err := svc.Connect(ctx, strings.Replace(wsServer.URL, "http", "ws", 1), nil, "same-id")
+			Expect(err).ToNot(HaveOccurred())
+			closed := &wsConnection{done: make(chan struct{})}
+			close(closed.done)
+			svc.readLoop(ctx, "same-id", closed) // the read loop of the closed connection ends late
+
+			Expect(svc.Close()).To(Succeed())
+			Eventually(peerClosed).Should(Receive(HaveOccurred()))
 		})
 	})
 

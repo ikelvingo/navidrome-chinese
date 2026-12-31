@@ -3,8 +3,8 @@ package e2e
 import (
 	"testing/fstest"
 
-	"github.com/Masterminds/squirrel"
 	"github.com/navidrome/navidrome/conf"
+	"github.com/navidrome/navidrome/db/sqlb"
 	"github.com/navidrome/navidrome/model"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -14,7 +14,7 @@ import (
 // https://www.navidrome.org/docs/usage/library/artwork/#mediafiles
 // Navidrome resolves mediafile artwork in this order:
 //  1. Embedded image from the mediafile itself
-//  2. For multi-disc albums, disc-level artwork
+//  2. Disc-level artwork, when the track has a disc number
 //  3. Album cover art
 //
 // Embedded art lands in the content-addressed store (asserted byte-for-byte); disc-level art is a
@@ -144,7 +144,7 @@ var _ = Describe("MediaFile artwork resolution", func() {
 func mediafileOn(relPath string) model.MediaFile {
 	GinkgoHelper()
 	mfs, err := rds.MediaFile().GetAll(rctx, model.QueryOptions{
-		Filters: squirrel.Like{"media_file.path": relPath},
+		Filters: sqlb.Like{"media_file.path": relPath},
 	})
 	Expect(err).ToNot(HaveOccurred())
 	if len(mfs) == 0 {

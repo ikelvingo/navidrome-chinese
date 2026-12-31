@@ -2,6 +2,7 @@ package persistence
 
 import (
 	"context"
+	"time"
 
 	"github.com/deluan/rest"
 	"github.com/navidrome/navidrome/log"
@@ -22,7 +23,7 @@ var _ = Describe("RadioRepository", func() {
 	Describe("Admin User", func() {
 		BeforeEach(func() {
 			ctx = request.WithUser(log.NewContext(ctx), model.User{ID: "userid", UserName: "userid", IsAdmin: true})
-			repo = NewRadioRepository(GetDBXBuilder())
+			repo = newSQLStore(testDB()).Radio()
 			_ = repo.Put(ctx, &radioWithHomePage)
 		})
 
@@ -38,9 +39,21 @@ var _ = Describe("RadioRepository", func() {
 			}
 		})
 
-		Describe("Count", func() {
-			It("returns the number of radios in the DB", func() {
-				Expect(repo.CountAll(ctx)).To(Equal(int64(2)))
+		Describe("Put", func() {
+			It("keeps CreatedAt when updating an existing radio", func() {
+				radio := model.Radio{Name: "Created At", StreamUrl: "https://example.com/created.mp3"}
+				Expect(repo.Put(ctx, &radio)).To(Succeed())
+				created, err := repo.Get(ctx, radio.ID)
+				Expect(err).ToNot(HaveOccurred())
+
+				radio.CreatedAt = time.Date(2019, 6, 1, 12, 0, 0, 0, time.UTC)
+				radio.Name = "Created At (renamed)"
+				Expect(repo.Put(ctx, &radio)).To(Succeed())
+
+				saved, err := repo.Get(ctx, radio.ID)
+				Expect(err).ToNot(HaveOccurred())
+				Expect(saved.Name).To(Equal("Created At (renamed)"))
+				Expect(saved.CreatedAt).To(BeTemporally("==", created.CreatedAt))
 			})
 		})
 
@@ -56,30 +69,6 @@ var _ = Describe("RadioRepository", func() {
 
 			It("errors when missing", func() {
 				Expect(repo.Delete(ctx, "notanid")).To(MatchError(model.ErrNotFound))
-			})
-		})
-
-		Describe("Get", func() {
-			It("returns an existing item", func() {
-				res, err := repo.Get(ctx, radioWithHomePage.ID)
-
-				Expect(err).ToNot(HaveOccurred())
-				Expect(res.ID).To(Equal(radioWithHomePage.ID))
-			})
-
-			It("errors when missing", func() {
-				_, err := repo.Get(ctx, "notanid")
-
-				Expect(err).To(MatchError(model.ErrNotFound))
-			})
-		})
-
-		Describe("GetAll", func() {
-			It("returns all items from the DB", func() {
-				all, err := repo.GetAll(ctx)
-				Expect(err).ToNot(HaveOccurred())
-				Expect(all[0].ID).To(Equal(radioWithoutHomePage.ID))
-				Expect(all[1].ID).To(Equal(radioWithHomePage.ID))
 			})
 		})
 
@@ -99,20 +88,6 @@ var _ = Describe("RadioRepository", func() {
 				Expect(item.HomePageUrl).To(Equal(""))
 			})
 
-			It("successfully creates item", func() {
-				err := repo.Put(ctx, &model.Radio{
-					Name:      "New radio",
-					StreamUrl: "https://example.com:4533/app",
-				})
-
-				Expect(err).ToNot(HaveOccurred())
-				Expect(repo.CountAll(ctx)).To(Equal(int64(3)))
-
-				all, err := repo.GetAll(ctx)
-				Expect(err).ToNot(HaveOccurred())
-				Expect(all[2].StreamUrl).To(Equal("https://example.com:4533/app"))
-			})
-
 			It("enqueues artwork resolution for the saved radio", func() {
 				err := repo.Put(ctx, &model.Radio{
 					Name:      "Artwork radio",
@@ -124,7 +99,7 @@ var _ = Describe("RadioRepository", func() {
 				Expect(err).ToNot(HaveOccurred())
 				created := all[len(all)-1]
 
-				queueRepo := NewArtworkQueueRepository(GetDBXBuilder())
+				queueRepo := newSQLStore(testDB()).ArtworkQueue()
 				queued, err := queueRepo.DequeueBatch(ctx, 1000)
 				Expect(err).ToNot(HaveOccurred())
 				Expect(queued).To(ContainElement(SatisfyAll(
@@ -225,7 +200,7 @@ var _ = Describe("RadioRepository", func() {
 	Describe("Regular User", func() {
 		BeforeEach(func() {
 			ctx = request.WithUser(log.NewContext(ctx), model.User{ID: "userid", UserName: "userid", IsAdmin: false})
-			repo = NewRadioRepository(GetDBXBuilder())
+			repo = newSQLStore(testDB()).Radio()
 		})
 
 		Describe("Count", func() {

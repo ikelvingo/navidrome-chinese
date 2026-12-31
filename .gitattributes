@@ -1,2 +1,3 @@
 *.sh text eol=lf
 Dockerfile text eol=lf
+api/bundled/** linguist-generated=true

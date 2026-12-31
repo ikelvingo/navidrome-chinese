@@ -3,27 +3,22 @@ package persistence
 import (
 	"context"
 
-	. "github.com/Masterminds/squirrel"
 	"github.com/deluan/rest"
+	. "github.com/navidrome/navidrome/db/sqlb"
 	"github.com/navidrome/navidrome/model"
-	"github.com/pocketbase/dbx"
 )
 
 type transcodingRepository struct {
 	sqlRepository
 }
 
-func NewTranscodingRepository(db dbx.Builder) model.TranscodingRepository {
-	r := &transcodingRepository{}
-	r.db = db
-	r.registerModel(&model.Transcoding{}, nil)
-	return r
+func newTranscodingRepository(db DBTX) model.TranscodingRepository {
+	return &transcodingRepository{newRepository[model.Transcoding](db, "transcoding", tableConfig{})}
 }
 
 func (r *transcodingRepository) Get(ctx context.Context, id string) (*model.Transcoding, error) {
 	sel := r.newSelect(ctx).Columns("*").Where(Eq{"id": id})
-	var res model.Transcoding
-	err := r.queryOne(ctx, sel, &res)
+	res, err := r.queryOne[model.Transcoding](ctx, sel)
 	return &res, err
 }
 
@@ -33,8 +28,7 @@ func (r *transcodingRepository) CountAll(ctx context.Context, qo ...model.QueryO
 
 func (r *transcodingRepository) FindByFormat(ctx context.Context, format string) (*model.Transcoding, error) {
 	sel := r.newSelect(ctx).Columns("*").Where(Eq{"target_format": format})
-	var res model.Transcoding
-	err := r.queryOne(ctx, sel, &res)
+	res, err := r.queryOne[model.Transcoding](ctx, sel)
 	return &res, err
 }
 
@@ -63,8 +57,7 @@ func (r *transcodingRepository) Read(ctx context.Context, id string) (*model.Tra
 
 func (r *transcodingRepository) ReadAll(ctx context.Context, options ...rest.QueryOptions) ([]model.Transcoding, error) {
 	sel := r.newSelect(ctx, r.parseRestOptions(ctx, options...)).Columns("*")
-	res := model.Transcodings{}
-	err := r.queryAll(ctx, sel, &res)
+	res, err := r.queryAll[model.Transcodings](ctx, sel)
 	if err != nil {
 		return nil, err
 	}

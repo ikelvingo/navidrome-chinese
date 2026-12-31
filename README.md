@@ -19,8 +19,8 @@ docker pull ikelvingo/navidrome-chinese:latest
 # 本地构建，版本取当前 HEAD 合入的最高上游 v 标签
 bash scripts/build-image.sh --load
 
-# 指定版本并推送 0.65.0-cse 与 latest
-bash scripts/build-image.sh 0.65.0 --push
+# 指定版本并推送 0.66.0-cse 与 latest
+bash scripts/build-image.sh 0.66.0 --push
 ```
 
 脚本固定使用 `GIT_TAG=v<version>-cse` 与 `GIT_SHA=中国特供<YYYYMMDD>`，Web 端版本显示为

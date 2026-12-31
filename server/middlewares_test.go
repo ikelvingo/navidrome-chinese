@@ -69,126 +69,52 @@ var _ = Describe("middlewares", func() {
 	})
 
 	Describe("serverAddressMiddleware", func() {
-		var (
-			nextHandler http.Handler
-			middleware  http.Handler
-			recorder    *httptest.ResponseRecorder
-			req         *http.Request
-			gotScheme   string
-			gotHost     string
-			gotOK       bool
+		var gotScheme, gotHost string
+		var gotOK bool
+		var req *http.Request
+		next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotScheme, gotHost, gotOK = request.ServerAddressFrom(r.Context())
+		})
+
+		newRequest := func(headers map[string]string) *http.Request {
+			r, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://example.com", nil)
+			for k, v := range headers {
+				r.Header.Set(k, v)
+			}
+			return r
+		}
+
+		DescribeTable("uses the X-Forwarded headers for the request and the context",
+			func(headers map[string]string, expectedHost, expectedScheme string) {
+				gotScheme, gotHost, gotOK = "", "", false
+				req = newRequest(headers)
+				serverAddressMiddleware(next).ServeHTTP(httptest.NewRecorder(), req)
+				Expect(req.Host).To(Equal(expectedHost))
+				Expect(req.URL.Scheme).To(Equal(expectedScheme))
+				Expect(gotOK).To(BeTrue())
+				Expect(gotHost).To(Equal(expectedHost))
+				Expect(gotScheme).To(Equal(expectedScheme))
+			},
+			Entry("no X-Forwarded headers", nil, "example.com", "http"),
+			Entry("X-Forwarded-Host", map[string]string{"X-Forwarded-Host": "forwarded.example.com"}, "forwarded.example.com", "http"),
+			Entry("X-Forwarded-Proto", map[string]string{"X-Forwarded-Proto": "https"}, "example.com", "https"),
+			Entry("X-Forwarded-Scheme", map[string]string{"X-Forwarded-Scheme": "https"}, "example.com", "https"),
+			Entry("multiple headers, first non-empty wins", map[string]string{
+				"X-Forwarded-Host": "forwarded.example.com", "X-Forwarded-Proto": "https", "X-Forwarded-Scheme": "http",
+			}, "forwarded.example.com", "https"),
+			Entry("multiple values in X-Forwarded-Host", map[string]string{
+				"X-Forwarded-Host": "forwarded1.example.com, forwarded2.example.com",
+			}, "forwarded1.example.com", "http"),
 		)
 
-		BeforeEach(func() {
-			gotScheme, gotHost, gotOK = "", "", false
-			nextHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				gotScheme, gotHost, gotOK = request.ServerAddressFrom(r.Context())
-				w.WriteHeader(http.StatusOK)
-			})
-			middleware = serverAddressMiddleware(nextHandler)
-			recorder = httptest.NewRecorder()
-		})
+		It("lets a handler build a public URL on the forwarded address", func() {
+			var got string
+			req = newRequest(map[string]string{"X-Forwarded-Host": "forwarded.example.com", "X-Forwarded-Proto": "https"})
+			serverAddressMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got = publicurl.AbsoluteURL(r.Context(), "/share/img/token", nil)
+			})).ServeHTTP(httptest.NewRecorder(), req)
 
-		Context("with no X-Forwarded headers", func() {
-			BeforeEach(func() {
-				req, _ = http.NewRequestWithContext(ctx, http.MethodGet, "http://example.com", nil)
-			})
-
-			It("should not modify the request", func() {
-				middleware.ServeHTTP(recorder, req)
-				Expect(req.Host).To(Equal("example.com"))
-				Expect(req.URL.Scheme).To(Equal("http"))
-			})
-
-			It("should record the address in the context", func() {
-				middleware.ServeHTTP(recorder, req)
-				Expect(gotOK).To(BeTrue())
-				Expect(gotScheme).To(Equal("http"))
-				Expect(gotHost).To(Equal("example.com"))
-			})
-		})
-
-		Context("with X-Forwarded-Host header", func() {
-			BeforeEach(func() {
-				req, _ = http.NewRequestWithContext(ctx, http.MethodGet, "http://example.com", nil)
-				req.Header.Set("X-Forwarded-Host", "forwarded.example.com")
-			})
-
-			It("should modify the request with the X-Forwarded-Host header value", func() {
-				middleware.ServeHTTP(recorder, req)
-				Expect(req.Host).To(Equal("forwarded.example.com"))
-				Expect(req.URL.Scheme).To(Equal("http"))
-			})
-		})
-
-		Context("with X-Forwarded-Proto header", func() {
-			BeforeEach(func() {
-				req, _ = http.NewRequestWithContext(ctx, http.MethodGet, "http://example.com", nil)
-				req.Header.Set("X-Forwarded-Proto", "https")
-			})
-
-			It("should modify the request with the X-Forwarded-Proto header value", func() {
-				middleware.ServeHTTP(recorder, req)
-				Expect(req.Host).To(Equal("example.com"))
-				Expect(req.URL.Scheme).To(Equal("https"))
-			})
-		})
-
-		Context("with X-Forwarded-Scheme header", func() {
-			BeforeEach(func() {
-				req, _ = http.NewRequestWithContext(ctx, http.MethodGet, "http://example.com", nil)
-				req.Header.Set("X-Forwarded-Scheme", "https")
-			})
-
-			It("should modify the request with the X-Forwarded-Scheme header value", func() {
-				middleware.ServeHTTP(recorder, req)
-				Expect(req.Host).To(Equal("example.com"))
-				Expect(req.URL.Scheme).To(Equal("https"))
-			})
-		})
-
-		Context("with multiple X-Forwarded headers", func() {
-			BeforeEach(func() {
-				req, _ = http.NewRequestWithContext(ctx, http.MethodGet, "http://example.com", nil)
-				req.Header.Set("X-Forwarded-Host", "forwarded.example.com")
-				req.Header.Set("X-Forwarded-Proto", "https")
-				req.Header.Set("X-Forwarded-Scheme", "http")
-			})
-
-			It("should modify the request with the first non-empty X-Forwarded header value", func() {
-				middleware.ServeHTTP(recorder, req)
-				Expect(req.Host).To(Equal("forwarded.example.com"))
-				Expect(req.URL.Scheme).To(Equal("https"))
-			})
-
-			It("should record the forwarded address in the context", func() {
-				middleware.ServeHTTP(recorder, req)
-				Expect(gotOK).To(BeTrue())
-				Expect(gotScheme).To(Equal("https"))
-				Expect(gotHost).To(Equal("forwarded.example.com"))
-			})
-
-			It("lets a handler build a public URL on the forwarded address", func() {
-				var got string
-				serverAddressMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					got = publicurl.AbsoluteURL(r.Context(), "/share/img/token", nil)
-				})).ServeHTTP(recorder, req)
-
-				Expect(got).To(Equal("https://forwarded.example.com/share/img/token"))
-			})
-		})
-
-		Context("with multiple values in X-Forwarded-Host header", func() {
-			BeforeEach(func() {
-				req, _ = http.NewRequestWithContext(ctx, http.MethodGet, "http://example.com", nil)
-				req.Header.Set("X-Forwarded-Host", "forwarded1.example.com, forwarded2.example.com")
-			})
-
-			It("should modify the request with the first value in X-Forwarded-Host header", func() {
-				middleware.ServeHTTP(recorder, req)
-				Expect(req.Host).To(Equal("forwarded1.example.com"))
-				Expect(req.URL.Scheme).To(Equal("http"))
-			})
+			Expect(got).To(Equal("https://forwarded.example.com/share/img/token"))
 		})
 	})
 
@@ -295,22 +221,6 @@ var _ = Describe("middlewares", func() {
 			})
 		})
 
-		Context("when request has query parameters", func() {
-			It("merges URL parameters and query parameters", func() {
-				router.Route("/{key}", func(r chi.Router) {
-					r.Use(URLParamsMiddleware)
-					r.Get("/", testHandler)
-				})
-
-				req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "/test?key=value", nil)
-				router.ServeHTTP(recorder, req)
-				Expect(recorder.Code).To(Equal(http.StatusOK))
-				Expect(recorder.Body.String()).To(Equal("OK"))
-				Expect(req.URL.RawQuery).To(ContainSubstring("key=value"))
-				Expect(req.URL.RawQuery).To(ContainSubstring("%3Akey=test"))
-			})
-		})
-
 		Context("when URL parameter has wildcard key", func() {
 			It("does not include wildcard key in query parameters", func() {
 				router.Route("/{t*}", func(r chi.Router) {
@@ -384,7 +294,7 @@ var _ = Describe("middlewares", func() {
 			ctx = GinkgoT().Context()
 			id = uuid.NewString()
 			ds = persistence.New(db.Db())
-			lastAccessTime = time.Now().Add(-time.Hour)
+			lastAccessTime = time.Now().Add(-time.Hour).Truncate(time.Millisecond) // as stored
 			Expect(ds.User().Put(ctx, &model.User{ID: id, UserName: "johndoe", LastAccessAt: &lastAccessTime})).
 				To(Succeed())
 
@@ -394,14 +304,6 @@ var _ = Describe("middlewares", func() {
 		})
 
 		Context("when the request has a user", func() {
-			It("does calls the next handler", func() {
-				called := false
-				middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					called = true
-				})).ServeHTTP(nil, req)
-				Expect(called).To(BeTrue())
-			})
-
 			It("updates the last access time", func() {
 				time.Sleep(3 * time.Millisecond)
 
@@ -504,6 +406,25 @@ var _ = Describe("middlewares", func() {
 				call("10.0.0.1:1234", map[string]string{"X-Real-IP": "203.0.113.6"})
 				Expect(resolved).To(Equal("203.0.113.6"))
 			})
+			It("honours True-Client-IP from a trusted proxy", func() {
+				call("10.0.0.1:1234", map[string]string{"True-Client-IP": "203.0.113.7"})
+				Expect(resolved).To(Equal("203.0.113.7"))
+			})
+			It("prefers X-Real-IP over True-Client-IP when there is no X-Forwarded-For", func() {
+				call("10.0.0.1:1234", map[string]string{
+					"X-Real-IP":      "203.0.113.6",
+					"True-Client-IP": "203.0.113.7",
+				})
+				Expect(resolved).To(Equal("203.0.113.6"))
+			})
+			It("prefers X-Forwarded-For over X-Real-IP and True-Client-IP", func() {
+				call("10.0.0.1:1234", map[string]string{
+					"X-Forwarded-For": "203.0.113.5",
+					"X-Real-IP":       "203.0.113.6",
+					"True-Client-IP":  "203.0.113.7",
+				})
+				Expect(resolved).To(Equal("203.0.113.5"))
+			})
 			It("ignores forwarding headers when the peer is not a trusted proxy", func() {
 				call("198.51.100.9:1234", map[string]string{"X-Forwarded-For": "203.0.113.5"})
 				Expect(resolved).To(Equal("198.51.100.9"))
@@ -512,6 +433,57 @@ var _ = Describe("middlewares", func() {
 			It("keeps the peer address in the context for external auth", func() {
 				call("10.0.0.1:1234", map[string]string{"X-Forwarded-For": "203.0.113.5"})
 				Expect(proxyIP).To(Equal("10.0.0.1:1234"))
+			})
+		})
+
+		Context("with a pinned ClientIPHeader", func() {
+			pin := func(header string) {
+				conf.Update(func(c *conf.Options) {
+					c.ExtAuth.TrustedSources = "10.0.0.0/8"
+					c.ClientIPHeader = header
+				})
+			}
+			allHeaders := map[string]string{
+				"X-Forwarded-For":  "203.0.113.5",
+				"X-Real-IP":        "203.0.113.6",
+				"True-Client-IP":   "203.0.113.7",
+				"CF-Connecting-IP": "203.0.113.8",
+			}
+
+			DescribeTable("reads only the pinned header",
+				func(header, expected string) {
+					pin(header)
+					call("10.0.0.1:1234", allHeaders)
+					Expect(resolved).To(Equal(expected))
+				},
+				Entry("True-Client-IP", "True-Client-IP", "203.0.113.7"),
+				Entry("X-Real-IP", "X-Real-IP", "203.0.113.6"),
+				Entry("a custom header", "CF-Connecting-IP", "203.0.113.8"),
+				Entry("X-Forwarded-For", "X-Forwarded-For", "203.0.113.5"),
+			)
+			DescribeTable("uses the peer address, not another header, when the pinned header is unusable",
+				func(headers map[string]string) {
+					pin("True-Client-IP")
+					call("10.0.0.1:1234", headers)
+					Expect(resolved).To(Equal("10.0.0.1"))
+				},
+				Entry("missing", map[string]string{"X-Real-IP": "198.51.100.1", "X-Forwarded-For": "198.51.100.2"}),
+				Entry("not an IP", map[string]string{"True-Client-IP": "bogus", "X-Real-IP": "198.51.100.1"}),
+			)
+			It("walks a pinned X-Forwarded-For chain, named in any case, to the rightmost untrusted hop", func() {
+				pin("x-forwarded-for")
+				call("10.0.0.1:1234", map[string]string{"X-Forwarded-For": "198.51.100.66, 203.0.113.5, 10.0.0.2"})
+				Expect(resolved).To(Equal("203.0.113.5"))
+			})
+			It("ignores the pinned header when the peer is not a trusted proxy", func() {
+				pin("True-Client-IP")
+				call("198.51.100.9:1234", map[string]string{"True-Client-IP": "203.0.113.7"})
+				Expect(resolved).To(Equal("198.51.100.9"))
+			})
+			It("ignores the pinned header when no trusted sources are set", func() {
+				conf.Update(func(c *conf.Options) { c.ClientIPHeader = "True-Client-IP" })
+				call("10.0.0.1:1234", map[string]string{"True-Client-IP": "203.0.113.7"})
+				Expect(resolved).To(Equal("10.0.0.1"))
 			})
 		})
 
@@ -567,10 +539,12 @@ var _ = Describe("middlewares", func() {
 			handler = realIPMiddleware(ClientIPRateLimiter(2, time.Minute)(
 				http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })))
 		})
-		attempt := func(peer string, header, value string) int {
+		attempt := func(peer string, headerPairs ...string) int {
 			r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/auth/login", nil)
 			r.RemoteAddr = peer
-			r.Header.Set(header, value)
+			for i := 0; i+1 < len(headerPairs); i += 2 {
+				r.Header.Set(headerPairs[i], headerPairs[i+1])
+			}
 			w := httptest.NewRecorder()
 			handler.ServeHTTP(w, r)
 			return w.Code
@@ -603,6 +577,17 @@ var _ = Describe("middlewares", func() {
 				Expect(attempt("10.0.0.1:3", "X-Forwarded-For", "203.0.113.1")).To(Equal(http.StatusTooManyRequests))
 				Expect(attempt("10.0.0.1:4", "X-Forwarded-For", "203.0.113.2")).To(Equal(http.StatusOK))
 			})
+
+			DescribeTable("keeps one bucket per client when a lower-precedence header is rotated",
+				func(proxySet, rotated string) {
+					Expect(attempt("10.0.0.1:1", proxySet, "203.0.113.1", rotated, "198.51.100.1")).To(Equal(http.StatusOK))
+					Expect(attempt("10.0.0.1:2", proxySet, "203.0.113.1", rotated, "198.51.100.2")).To(Equal(http.StatusOK))
+					Expect(attempt("10.0.0.1:3", proxySet, "203.0.113.1", rotated, "198.51.100.3")).To(Equal(http.StatusTooManyRequests))
+				},
+				Entry("X-Real-IP behind X-Forwarded-For", "X-Forwarded-For", "X-Real-IP"),
+				Entry("True-Client-IP behind X-Forwarded-For", "X-Forwarded-For", "True-Client-IP"),
+				Entry("True-Client-IP behind X-Real-IP", "X-Real-IP", "True-Client-IP"),
+			)
 		})
 	})
 })

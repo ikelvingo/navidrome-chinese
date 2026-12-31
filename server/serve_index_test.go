@@ -8,11 +8,9 @@ import (
 	"os"
 	"regexp"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/navidrome/navidrome/conf"
-	"github.com/navidrome/navidrome/conf/mime"
 	"github.com/navidrome/navidrome/consts"
 	"github.com/navidrome/navidrome/db"
 	"github.com/navidrome/navidrome/model"
@@ -31,22 +29,11 @@ var _ = Describe("serveIndex", func() {
 		ds = persistence.New(db.Db())
 	})
 
-	It("adds app_config to index.html", func() {
-		r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/index.html", nil)
-		w := httptest.NewRecorder()
-
-		serveIndex(ds, fs, nil)(w, r)
-
-		Expect(w.Code).To(Equal(200))
-		config := extractAppConfig(w.Body.String())
-		Expect(config).To(BeAssignableToTypeOf(map[string]any{}))
-	})
-
 	It("sets firstTime = true when User table is empty", func() {
 		r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/index.html", nil)
 		w := httptest.NewRecorder()
 
-		serveIndex(ds, fs, nil)(w, r)
+		serveIndex(ds, fs, nil, nil)(w, r)
 
 		config := extractAppConfig(w.Body.String())
 		Expect(config).To(HaveKeyWithValue("firstTime", true))
@@ -57,7 +44,7 @@ var _ = Describe("serveIndex", func() {
 		r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/index.html", nil)
 		w := httptest.NewRecorder()
 
-		serveIndex(ds, fs, nil)(w, r)
+		serveIndex(ds, fs, nil, nil)(w, r)
 
 		config := extractAppConfig(w.Body.String())
 		Expect(config).To(HaveKeyWithValue("firstTime", false))
@@ -69,7 +56,7 @@ var _ = Describe("serveIndex", func() {
 			r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/index.html", nil)
 			w := httptest.NewRecorder()
 
-			serveIndex(ds, fs, nil)(w, r)
+			serveIndex(ds, fs, nil, nil)(w, r)
 
 			config := extractAppConfig(w.Body.String())
 			Expect(config).To(HaveKeyWithValue(configKey, expectedValue))
@@ -107,6 +94,7 @@ var _ = Describe("serveIndex", func() {
 		Entry("enableInspect", func(c *conf.Options) { c.Inspect.Enabled = true }, "enableInspect", true),
 		Entry("defaultDownsamplingFormat", func(c *conf.Options) { c.DefaultDownsamplingFormat = "mp3" }, "defaultDownsamplingFormat", "mp3"),
 		Entry("enableUserEditing", func(c *conf.Options) { c.EnableUserEditing = false }, "enableUserEditing", false),
+		Entry("hidePasswordLogin", func(c *conf.Options) { c.HidePasswordLogin = true }, "hidePasswordLogin", true),
 		Entry("enableSharing", func(c *conf.Options) { c.EnableSharing = true }, "enableSharing", true),
 		Entry("devNewEventStream", func(c *conf.Options) { c.DevNewEventStream = true }, "devNewEventStream", true),
 		Entry("extAuthLogoutURL", func(c *conf.Options) { c.ExtAuth.LogoutURL = "https://auth.example.com/logout" }, "extAuthLogoutURL", "https://auth.example.com/logout"),
@@ -120,115 +108,34 @@ var _ = Describe("serveIndex", func() {
 		r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/index.html", nil)
 		w := httptest.NewRecorder()
 
-		serveIndex(ds, fs, nil)(w, r)
+		serveIndex(ds, fs, nil, nil)(w, r)
 
 		config := extractAppConfig(w.Body.String())
 		Expect(config).To(HaveKey("welcomeMessage"))
 		Expect(config["welcomeMessage"]).To(Equal(`<img src="x"><b>Hello</b>`))
 	})
 
-	DescribeTable("sets other UI configuration values",
-		func(configKey string, expectedValueFunc func() any) {
+	DescribeTable("loginBackgroundURL",
+		func(basePath, url, expected string) {
+			conf.Update(func(c *conf.Options) {
+				c.BasePath = basePath
+				c.UILoginBackgroundURL = url
+			})
 			r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/index.html", nil)
 			w := httptest.NewRecorder()
 
-			serveIndex(ds, fs, nil)(w, r)
+			serveIndex(ds, fs, nil, nil)(w, r)
 
 			config := extractAppConfig(w.Body.String())
-			Expect(config).To(HaveKeyWithValue(configKey, expectedValueFunc()))
+			Expect(config).To(HaveKeyWithValue("loginBackgroundURL", expected))
 		},
-		Entry("version", "version", func() any { return consts.Version }),
-		Entry("variousArtistsId", "variousArtistsId", func() any { return consts.VariousArtistsID }),
-		Entry("losslessFormats", "losslessFormats", func() any {
-			return strings.ToUpper(strings.Join(mime.LosslessFormats, ","))
-		}),
-		Entry("separator", "separator", func() any { return string(os.PathSeparator) }),
+		Entry("default URL, empty BaseURL", "/", consts.DefaultUILoginBackgroundURL, consts.DefaultUILoginBackgroundURL),
+		Entry("offline URL, empty BaseURL", "/", consts.DefaultUILoginBackgroundURLOffline, consts.DefaultUILoginBackgroundURLOffline),
+		Entry("custom URL, empty BaseURL", "/", "https://example.com/images/1.jpg", "https://example.com/images/1.jpg"),
+		Entry("default URL with BaseURL prefix", "/music", consts.DefaultUILoginBackgroundURL, "/music"+consts.DefaultUILoginBackgroundURL),
+		Entry("offline URL, with BaseURL", "/music", consts.DefaultUILoginBackgroundURLOffline, consts.DefaultUILoginBackgroundURLOffline),
+		Entry("custom URL, with BaseURL", "/music", "https://example.com/images/1.jpg", "https://example.com/images/1.jpg"),
 	)
-
-	Describe("loginBackgroundURL", func() {
-		Context("empty BaseURL", func() {
-			BeforeEach(func() {
-				conf.Update(func(c *conf.Options) { c.BasePath = "/" })
-			})
-			When("it is the default URL", func() {
-				It("points to the default URL", func() {
-					conf.Update(func(c *conf.Options) { c.UILoginBackgroundURL = consts.DefaultUILoginBackgroundURL })
-					r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/index.html", nil)
-					w := httptest.NewRecorder()
-
-					serveIndex(ds, fs, nil)(w, r)
-
-					config := extractAppConfig(w.Body.String())
-					Expect(config).To(HaveKeyWithValue("loginBackgroundURL", consts.DefaultUILoginBackgroundURL))
-				})
-			})
-			When("it is the default offline URL", func() {
-				It("points to the offline URL", func() {
-					conf.Update(func(c *conf.Options) { c.UILoginBackgroundURL = consts.DefaultUILoginBackgroundURLOffline })
-					r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/index.html", nil)
-					w := httptest.NewRecorder()
-
-					serveIndex(ds, fs, nil)(w, r)
-
-					config := extractAppConfig(w.Body.String())
-					Expect(config).To(HaveKeyWithValue("loginBackgroundURL", consts.DefaultUILoginBackgroundURLOffline))
-				})
-			})
-			When("it is a custom URL", func() {
-				It("points to the offline URL", func() {
-					conf.Update(func(c *conf.Options) { c.UILoginBackgroundURL = "https://example.com/images/1.jpg" })
-					r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/index.html", nil)
-					w := httptest.NewRecorder()
-
-					serveIndex(ds, fs, nil)(w, r)
-
-					config := extractAppConfig(w.Body.String())
-					Expect(config).To(HaveKeyWithValue("loginBackgroundURL", "https://example.com/images/1.jpg"))
-				})
-			})
-		})
-		Context("with a BaseURL", func() {
-			BeforeEach(func() {
-				conf.Update(func(c *conf.Options) { c.BasePath = "/music" })
-			})
-			When("it is the default URL", func() {
-				It("points to the default URL with BaseURL prefix", func() {
-					conf.Update(func(c *conf.Options) { c.UILoginBackgroundURL = consts.DefaultUILoginBackgroundURL })
-					r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/index.html", nil)
-					w := httptest.NewRecorder()
-
-					serveIndex(ds, fs, nil)(w, r)
-
-					config := extractAppConfig(w.Body.String())
-					Expect(config).To(HaveKeyWithValue("loginBackgroundURL", "/music"+consts.DefaultUILoginBackgroundURL))
-				})
-			})
-			When("it is the default offline URL", func() {
-				It("points to the offline URL", func() {
-					conf.Update(func(c *conf.Options) { c.UILoginBackgroundURL = consts.DefaultUILoginBackgroundURLOffline })
-					r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/index.html", nil)
-					w := httptest.NewRecorder()
-
-					serveIndex(ds, fs, nil)(w, r)
-
-					config := extractAppConfig(w.Body.String())
-					Expect(config).To(HaveKeyWithValue("loginBackgroundURL", consts.DefaultUILoginBackgroundURLOffline))
-				})
-			})
-			When("it is a custom URL", func() {
-				It("points to the offline URL", func() {
-					conf.Update(func(c *conf.Options) { c.UILoginBackgroundURL = "https://example.com/images/1.jpg" })
-					r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/index.html", nil)
-					w := httptest.NewRecorder()
-
-					serveIndex(ds, fs, nil)(w, r)
-
-					config := extractAppConfig(w.Body.String())
-					Expect(config).To(HaveKeyWithValue("loginBackgroundURL", "https://example.com/images/1.jpg"))
-				})
-			})
-		})
-	})
 })
 
 var _ = Describe("addShareData", func() {

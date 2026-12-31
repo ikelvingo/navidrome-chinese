@@ -10,11 +10,14 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/navidrome/navidrome/conf"
 	"github.com/navidrome/navidrome/core/agents"
 	"github.com/navidrome/navidrome/core/ffmpeg"
+	"github.com/navidrome/navidrome/log"
 	"github.com/navidrome/navidrome/model"
 	"github.com/navidrome/navidrome/persistence"
 )
@@ -22,8 +25,8 @@ import (
 // resolution is one attempted acquisition outcome for an entity.
 type resolution struct {
 	reader     io.ReadCloser // nil when no source yielded an image
-	source     string        // model.ItemArtwork.Source value: "folder", "embedded", "external", "upload", "generated"
-	sourcePath string        // backing library/upload file (folder/upload: the image; embedded: the audio file); "" otherwise
+	source     string        // model.ItemArtwork.Source value: "folder", "embedded", "external" (m3u), "external:<agent>", "upload", "generated"
+	sourcePath string        // backing library/upload file (folder/upload: the image; embedded: the audio file), or the m3u image URL; "" otherwise
 	refMtime   int64         // sourcePath mtime (unix-nanoseconds) at resolution; 0 when no sourcePath
 	// a faulted external source, carrying the provider's requested delay when it named one.
 	// With no reader it forces failed (never absent); on a hit, serve this but retry later.
@@ -264,21 +267,16 @@ func (r *resolver) resolveArtist(ctx context.Context, artistID string) (resoluti
 	if err != nil {
 		return resolution{}, err
 	}
-	albumPaths, imgFiles, _, err := loadArtistAlbumRoots(ctx, r.ds, als)
+	libs, unreadable, err := loadArtistLibraries(ctx, r.ds, als)
 	if err != nil {
 		return resolution{}, err
 	}
-	artistFolder, _, err := loadArtistFolder(ctx, r.ds, als, albumPaths)
-	if err != nil {
-		return resolution{}, err
+	if unreadable {
+		// A skipped library may hold the image, so a miss must not settle the artist as absent.
+		chain.localErr = true
+		chain.record("library", OutcomeUnreadable, "a library holding the artist's albums could not be opened")
 	}
-	var lib libraryView
-	if len(als) > 0 {
-		lib, err = loadLibraryView(ctx, r.ds, als[0].LibraryID)
-		if err != nil {
-			return resolution{}, err
-		}
-	}
+	folderLibs := slices.DeleteFunc(slices.Clone(libs), func(l artistLibrary) bool { return l.folder == "" })
 
 	for pattern := range strings.SplitSeq(strings.ToLower(conf.Server().ArtistArtPriority), ",") {
 		pattern = strings.TrimSpace(pattern)
@@ -298,30 +296,48 @@ func (r *resolver) resolveArtist(ctx context.Context, artistID string) (resoluti
 				return res, nil
 			}
 		case strings.HasPrefix(pattern, "album/"):
-			if lib.FS == nil {
+			if len(libs) == 0 {
 				chain.record(pattern, OutcomeSkipped, "artist has no albums")
 				continue
 			}
-			res, ok := resolveFolderFile(ctx, lib, imgFiles, strings.TrimPrefix(pattern, "album/"))
+			albumPattern := strings.TrimPrefix(pattern, "album/")
+			res, ok := firstLibraryHit(libs, func(l artistLibrary) (resolution, bool) {
+				return resolveFolderFile(ctx, l.lib, l.imgFiles, albumPattern)
+			})
 			if res, ok = chain.try(pattern, res, ok); ok {
 				return res, nil
 			}
 		default:
-			if lib.FS == nil {
+			if len(libs) == 0 {
 				chain.record(pattern, OutcomeSkipped, "artist has no albums")
 				continue
 			}
-			if artistFolder == "" {
+			if len(folderLibs) == 0 {
 				chain.record(pattern, OutcomeSkipped, "no artist folder")
 				continue
 			}
-			res, ok := resolveArtistFolderPattern(ctx, lib, artistFolder, pattern)
+			res, ok := firstLibraryHit(folderLibs, func(l artistLibrary) (resolution, bool) {
+				return resolveArtistFolderPattern(ctx, l.lib, l.folder, pattern)
+			})
 			if res, ok = chain.try(pattern, res, ok); ok {
 				return res, nil
 			}
 		}
 	}
 	return chain.exhausted(), nil
+}
+
+// firstLibraryHit returns the first library's hit, or a miss that keeps any unreadable candidate.
+func firstLibraryHit(libs []artistLibrary, resolve func(artistLibrary) (resolution, bool)) (resolution, bool) {
+	var unreadable bool
+	for _, l := range libs {
+		res, ok := resolve(l)
+		if ok {
+			return res, true
+		}
+		unreadable = unreadable || res.localError
+	}
+	return resolution{localError: unreadable}, false
 }
 
 // PlaylistGridSamples is how many albums resolvePlaylist samples to build the generated grid.
@@ -335,27 +351,19 @@ func (r *resolver) resolvePlaylist(ctx context.Context, playlistID string) (reso
 	}
 
 	var extErr error
-	for _, src := range []struct{ path, source string }{
-		{pl.UploadedImagePath(), "upload"},
-		{findPlaylistSidecarPath(ctx, pl.Path), "folder"},
+	// A local ExternalImageURL is file-backed and served in place; only http(s) needs the gated fetch.
+	localImg, remoteImg := classifyPlaylistImage(pl.ExternalImageURL)
+	for _, step := range []func() (resolution, bool){
+		func() (resolution, bool) { return resolveLocalFile(pl.UploadedImagePath(), "upload") },
+		func() (resolution, bool) { return r.resolvePlaylistFile(ctx, findPlaylistSidecarPath(ctx, pl.Path)) },
+		func() (resolution, bool) { return r.resolvePlaylistFile(ctx, localImg) },
 	} {
-		res, ok := resolveLocalFile(src.path, src.source)
+		res, ok := step()
 		if ok {
 			return res, nil
 		}
 		if res.localError {
 			// These outrank the generated grid; falling through would replace them with it.
-			return res, nil
-		}
-	}
-	// A local ExternalImageURL is file-backed and served in place; only http(s) needs the gated fetch.
-	localImg, remoteImg := classifyPlaylistImage(pl.ExternalImageURL)
-	if localImg != "" {
-		res, ok := resolveLocalFile(localImg, "folder")
-		if ok {
-			return res, nil
-		}
-		if res.localError {
 			return res, nil
 		}
 	}
@@ -379,7 +387,7 @@ func (r *resolver) resolvePlaylist(ctx context.Context, playlistID string) (reso
 	if tracks == nil {
 		return resolution{}, fmt.Errorf("resolvePlaylist: could not load tracks for playlist %s", pl.ID)
 	}
-	albumIDs, err := tracks.GetAlbumIDs(ctx, model.QueryOptions{Max: PlaylistGridSamples, Sort: "random()"})
+	albumIDs, err := tracks.GetAlbumIDs(ctx, model.QueryOptions{Max: PlaylistGridSamples, Sort: "random"})
 	if err != nil {
 		return resolution{}, err
 	}
@@ -468,7 +476,7 @@ func (r *resolver) resolveMediaFile(ctx context.Context, id string) (resolution,
 }
 
 // resolveDisc walks conf.Server().DiscArtPriority. Disc artwork keeps no state row and is never
-// queued: the serving path reads it through on every request, so this only ever explains.
+// queued: the serving path has its own read-through, so this only ever explains.
 func (r *resolver) resolveDisc(ctx context.Context, id string) (resolution, error) {
 	dr, err := newDiscArtworkReader(ctx, r.ds, model.ArtworkID{Kind: model.KindDiscArtwork, ID: id})
 	if err != nil {
@@ -489,6 +497,53 @@ func resolveExternalStep(gate gateFunc, name string, sf sourceFunc) (resolution,
 		return resolution{}, false, nil
 	}
 	return resolution{}, false, err
+}
+
+func (r *resolver) resolvePlaylistFile(ctx context.Context, path string) (resolution, bool) {
+	f, err := openPlaylistImage(ctx, r.ds, path)
+	if err != nil {
+		return resolution{source: "folder", localError: !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, model.ErrOutsideLibrary)}, false
+	}
+	return resolution{reader: f, source: "folder", sourcePath: path, refMtime: openedMtime(f)}, true
+}
+
+// openPlaylistImage opens a playlist image from disk only if it stays inside its library or its own folder.
+func openPlaylistImage(ctx context.Context, ds model.DataStore, path string) (*os.File, error) {
+	if path == "" || !model.IsImageFile(path) {
+		return nil, fs.ErrNotExist
+	}
+	libs, err := ds.Library().GetAll(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// Paths can be relative, like the default ./music, so both sides are made absolute before matching.
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	for i := range libs {
+		if libs[i].Path == "" {
+			continue
+		}
+		if abs, err := filepath.Abs(libs[i].Path); err == nil {
+			libs[i].Path = abs
+		}
+	}
+	var libPath string
+	if lib, ok := model.NewLibraryMatcher(libs).FindLibrary(path); ok {
+		libPath = lib.Path
+	}
+	f, target, err := model.OpenInLibrary(libPath, path)
+	if err == nil && !model.IsImageFile(target) {
+		f.Close()
+		err = model.ErrOutsideLibrary
+	}
+	if err != nil {
+		if errors.Is(err, model.ErrOutsideLibrary) {
+			log.Warn(ctx, "Artwork: Ignoring playlist image that links outside the library", "path", path)
+		}
+		return nil, err
+	}
+	return f, nil
 }
 
 // classifyPlaylistImage splits a playlist ExternalImageURL into a local filesystem path or a

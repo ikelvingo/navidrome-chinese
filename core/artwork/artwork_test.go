@@ -13,6 +13,7 @@ import (
 	"github.com/navidrome/navidrome/conf"
 	"github.com/navidrome/navidrome/consts"
 	"github.com/navidrome/navidrome/db"
+	"github.com/navidrome/navidrome/db/sqlb"
 	"github.com/navidrome/navidrome/model"
 	"github.com/navidrome/navidrome/persistence/persistencetest"
 	"github.com/navidrome/navidrome/resources"
@@ -45,7 +46,7 @@ var _ = Describe("Artwork", func() {
 
 	setImagesUpdatedAt := func(folderID string, t time.Time) {
 		GinkgoHelper()
-		_, err := db.Db().ExecContext(ctx, "UPDATE folder SET images_updated_at = ? WHERE id = ?", t, folderID)
+		_, err := sqlb.Expr("UPDATE folder SET images_updated_at = ? WHERE id = ?", t, folderID).Exec(ctx, db.Db())
 		Expect(err).ToNot(HaveOccurred())
 	}
 
@@ -161,6 +162,131 @@ var _ = Describe("Artwork", func() {
 			Expect(readAll(img)).To(Equal(coverBytes))
 		})
 
+		DescribeTable("does not serve a cached resize of a playlist image once its link changes",
+			func(change func(link, libDir, outsideDir string), resolvesAgain bool) {
+				tests.SkipOnWindows("symlink semantics")
+				libDir, outsideDir := GinkgoT().TempDir(), GinkgoT().TempDir()
+				Expect(os.WriteFile(filepath.Join(libDir, "real.jpg"), coverBytes, 0600)).To(Succeed())
+				Expect(os.WriteFile(filepath.Join(outsideDir, "secret.jpg"), coverBytes, 0600)).To(Succeed())
+				past := time.Now().Add(-time.Hour)
+				Expect(os.Chtimes(filepath.Join(libDir, "real.jpg"), past, past)).To(Succeed())
+				link := filepath.Join(libDir, "cover.jpg")
+				Expect(os.Symlink(filepath.Join(libDir, "real.jpg"), link)).To(Succeed())
+				putPlaylist(ctx, ds, model.Playlist{ID: "plcached", Name: "Playlist", ExternalImageURL: link})
+				Expect(artRepo.PutImage(ctx, &model.Artwork{Hash: "ffffffffffffffff", Mime: "image/jpeg"})).To(Succeed())
+				Expect(artRepo.PutItemArtwork(ctx, &model.ItemArtwork{
+					ItemKind: "pl", ItemID: "plcached", Hash: "ffffffffffffffff",
+					Source: "folder", SourcePath: link, RefMtime: fileMtime(link),
+				})).To(Succeed())
+
+				_, err := svc.Get(asAdmin(ctx), tests.MustParseArtworkID("pl-plcached"), 100, false)
+				Expect(err).ToNot(HaveOccurred())
+				Eventually(func(g Gomega) {
+					s, err := imgCache.Get(ctx, &resizedItem{hash: "ffffffffffffffff:checked", size: 100, ffmpeg: ffm,
+						open: func() (io.ReadCloser, error) { return nil, os.ErrNotExist }})
+					g.Expect(err).ToNot(HaveOccurred())
+					g.Expect(s.Cached).To(BeTrue())
+					_ = s.Close()
+				}).Should(Succeed())
+
+				change(link, libDir, outsideDir)
+				img, err := svc.Get(asAdmin(ctx), tests.MustParseArtworkID("pl-plcached"), 100, false)
+				if resolvesAgain {
+					Expect(err).ToNot(HaveOccurred())
+					Expect(img.Hash).ToNot(Equal("ffffffffffffffff"), "served from the cached resize")
+					_ = img.Close()
+				} else {
+					Expect(err).To(MatchError(ErrUnavailable))
+				}
+				Expect(queuedPriority("pl", "plcached")).To(Equal(model.ArtworkPriorityBump))
+			},
+			Entry("when it points outside the library", func(link, _, outsideDir string) {
+				Expect(os.Remove(link)).To(Succeed())
+				Expect(os.Symlink(filepath.Join(outsideDir, "secret.jpg"), link)).To(Succeed())
+			}, false),
+			Entry("when it points to another image in the library", func(link, libDir, _ string) {
+				Expect(os.WriteFile(filepath.Join(libDir, "other.jpg"), coverBytes, 0600)).To(Succeed())
+				Expect(os.Remove(link)).To(Succeed())
+				Expect(os.Symlink(filepath.Join(libDir, "other.jpg"), link)).To(Succeed())
+			}, true),
+			Entry("when its row has no recorded mtime", func(link, _, _ string) {
+				Expect(artRepo.PutItemArtwork(ctx, &model.ItemArtwork{
+					ItemKind: "pl", ItemID: "plcached", Hash: "ffffffffffffffff", Source: "folder", SourcePath: link,
+				})).To(Succeed())
+			}, true),
+			Entry("when its row has no recorded mtime and the file has the zero mtime", func(link, libDir, _ string) {
+				Expect(os.Chtimes(filepath.Join(libDir, "real.jpg"), time.Unix(0, 0), time.Unix(0, 0))).To(Succeed())
+				Expect(artRepo.PutItemArtwork(ctx, &model.ItemArtwork{
+					ItemKind: "pl", ItemID: "plcached", Hash: "ffffffffffffffff", Source: "folder", SourcePath: link,
+				})).To(Succeed())
+			}, true),
+			Entry("when its target is gone", func(_, libDir, _ string) {
+				Expect(os.Remove(filepath.Join(libDir, "real.jpg"))).To(Succeed())
+			}, false),
+		)
+
+		It("never reuses a playlist resize cached before playlist images were checked", func() {
+			dir := GinkgoT().TempDir()
+			imgPath := filepath.Join(dir, "cover.jpg")
+			Expect(os.WriteFile(imgPath, coverBytes, 0600)).To(Succeed())
+			putPlaylist(ctx, ds, model.Playlist{ID: "pllegacy", Name: "Playlist", ExternalImageURL: imgPath})
+			Expect(artRepo.PutImage(ctx, &model.Artwork{Hash: "cdcdcdcdcdcdcdcd", Mime: "image/jpeg"})).To(Succeed())
+			Expect(artRepo.PutItemArtwork(ctx, &model.ItemArtwork{
+				ItemKind: "pl", ItemID: "pllegacy", Hash: "cdcdcdcdcdcdcdcd",
+				Source: "folder", SourcePath: imgPath, RefMtime: fileMtime(imgPath),
+			})).To(Succeed())
+
+			// Bytes an older version cached for this hash, from whatever file the playlist named then.
+			legacy := []byte("cached from a file outside the library")
+			seed := func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(legacy)), nil }
+			stream, err := imgCache.Get(ctx, &resizedItem{hash: "cdcdcdcdcdcdcdcd", size: 100, open: seed, ffmpeg: ffm})
+			Expect(err).ToNot(HaveOccurred())
+			Expect(io.ReadAll(stream)).To(Equal(legacy))
+			Expect(stream.Close()).To(Succeed())
+			Eventually(func(g Gomega) {
+				s, err := imgCache.Get(ctx, &resizedItem{hash: "cdcdcdcdcdcdcdcd", size: 100, ffmpeg: ffm,
+					open: func() (io.ReadCloser, error) { return nil, os.ErrNotExist }})
+				g.Expect(err).ToNot(HaveOccurred())
+				g.Expect(s.Cached).To(BeTrue())
+				_ = s.Close()
+			}).Should(Succeed())
+
+			img, err := svc.Get(asAdmin(ctx), tests.MustParseArtworkID("pl-pllegacy"), 100, false)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(readAll(img)).ToNot(Equal(legacy))
+		})
+
+		It("reads a cached playlist image only through a handle checked to stay inside the library", func() {
+			tests.SkipOnWindows("symlink semantics")
+			dir, outsideDir := GinkgoT().TempDir(), GinkgoT().TempDir()
+			Expect(os.WriteFile(filepath.Join(outsideDir, "secret.jpg"), []byte("outside the library"), 0600)).To(Succeed())
+			link := filepath.Join(dir, "cover.jpg")
+			Expect(os.Symlink(filepath.Join(outsideDir, "secret.jpg"), link)).To(Succeed())
+			ia := &model.ItemArtwork{ItemKind: "pl", ItemID: "plswap", Source: "folder", SourcePath: link, RefMtime: fileMtime(link)}
+
+			r, err := openOriginal(ctx, ds, ia, "image/jpeg", store)
+			if r != nil {
+				r.Close()
+			}
+			Expect(err).To(MatchError(model.ErrOutsideLibrary))
+		})
+
+		It("keeps serving a cached playlist image that is still inside its folder", func() {
+			dir := GinkgoT().TempDir()
+			imgPath := filepath.Join(dir, "cover.jpg")
+			Expect(os.WriteFile(imgPath, coverBytes, 0600)).To(Succeed())
+			putPlaylist(ctx, ds, model.Playlist{ID: "plok", Name: "Playlist", ExternalImageURL: imgPath})
+			Expect(artRepo.PutImage(ctx, &model.Artwork{Hash: "abababababababab", Mime: "image/jpeg"})).To(Succeed())
+			Expect(artRepo.PutItemArtwork(ctx, &model.ItemArtwork{
+				ItemKind: "pl", ItemID: "plok", Hash: "abababababababab",
+				Source: "folder", SourcePath: imgPath, RefMtime: fileMtime(imgPath),
+			})).To(Succeed())
+
+			img, err := svc.Get(asAdmin(ctx), tests.MustParseArtworkID("pl-plok"), 0, false)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(readAll(img)).To(Equal(coverBytes))
+		})
+
 		It("treats a file-backed row pointing at a non-image file as dangling", func() {
 			dir := GinkgoT().TempDir()
 			secretPath := filepath.Join(dir, "config.ini")
@@ -174,7 +300,7 @@ var _ = Describe("Artwork", func() {
 
 			_, err := svc.Get(ctx, tests.MustParseArtworkID("al-alni"), 0, false)
 			Expect(err).To(MatchError(ErrUnavailable))
-			Expect(queuedPriority("al", "alni")).To(Equal(model.ArtworkPriorityScan))
+			Expect(queuedPriority("al", "alni")).To(Equal(model.ArtworkPriorityBump))
 		})
 
 		It("refuses a non-image file-backed row even when a resized copy is already cached", func() {
@@ -205,10 +331,10 @@ var _ = Describe("Artwork", func() {
 
 			_, err = svc.Get(ctx, tests.MustParseArtworkID("al-alnic"), 100, false)
 			Expect(err).To(MatchError(ErrUnavailable))
-			Expect(queuedPriority("al", "alnic")).To(Equal(model.ArtworkPriorityScan))
+			Expect(queuedPriority("al", "alnic")).To(Equal(model.ArtworkPriorityBump))
 		})
 
-		It("treats a full-size mtime mismatch as dangling: unavailable, re-enqueued at Scan, state untouched", func() {
+		It("treats a full-size mtime mismatch as dangling: unavailable, re-enqueued, state untouched", func() {
 			dir := GinkgoT().TempDir()
 			imgPath := filepath.Join(dir, "cover.jpg")
 			Expect(os.WriteFile(imgPath, coverBytes, 0600)).To(Succeed())
@@ -221,7 +347,7 @@ var _ = Describe("Artwork", func() {
 
 			_, err := svc.Get(ctx, tests.MustParseArtworkID("al-al3"), 0, false)
 			Expect(err).To(MatchError(ErrUnavailable))
-			Expect(queuedPriority("al", "al3")).To(Equal(model.ArtworkPriorityScan))
+			Expect(queuedPriority("al", "al3")).To(Equal(model.ArtworkPriorityBump))
 			ia, err := artRepo.GetItemArtwork(ctx, model.KindAlbumArtwork, "al3", model.ImageTypePrimary)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(ia.Hash).To(Equal("bbbbbbbbbbbbbbbb"))
@@ -240,7 +366,7 @@ var _ = Describe("Artwork", func() {
 
 			_, err := svc.Get(ctx, tests.MustParseArtworkID("al-al3b"), 100, false)
 			Expect(err).To(MatchError(ErrUnavailable))
-			Expect(queuedPriority("al", "al3b")).To(Equal(model.ArtworkPriorityScan))
+			Expect(queuedPriority("al", "al3b")).To(Equal(model.ArtworkPriorityBump))
 		})
 
 		// State rows outlive a deleted entity until the next prune.
@@ -266,6 +392,21 @@ var _ = Describe("Artwork", func() {
 	})
 
 	Describe("provisional read-through", func() {
+		It("reads an album's art live while its found row points at a file that is gone", func() {
+			fid := putFolder(ctx, ds, fixtureAlbumDir, "cover.jpg")
+			persistencetest.PutAlbums(ctx, ds, model.Album{ID: "almv", Name: "Album", FolderIDs: []string{fid}})
+			hash := seedFoundStore("al", "almv", coverBytes)
+			Expect(artRepo.PutItemArtwork(ctx, &model.ItemArtwork{
+				ItemKind: "al", ItemID: "almv", Hash: hash, Source: "embedded",
+				SourcePath: filepath.Join(GinkgoT().TempDir(), "renamed-away.mp3"), RefMtime: 1,
+			})).To(Succeed())
+
+			img, err := svc.Get(ctx, tests.MustParseArtworkID("al-almv"), 0, false)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(readAll(img)).To(Equal(coverBytes))
+			Expect(queued(ctx, ds, "al", "almv")).ToNot(BeNil(), "the stale row is still re-resolved")
+		})
+
 		It("serves local folder art, enqueues a Bump, and writes no state row", func() {
 			fid := putFolder(ctx, ds, fixtureAlbumDir, "cover.jpg")
 			persistencetest.PutAlbums(ctx, ds, model.Album{ID: "al5", Name: "Album", FolderIDs: []string{fid}})
@@ -344,6 +485,26 @@ var _ = Describe("Artwork", func() {
 			Expect(queuedPriority("mf", "mf4")).To(Equal(model.ArtworkPriorityBump))
 			_, err = artRepo.GetItemArtwork(ctx, model.KindMediaFileArtwork, "mf4", model.ImageTypePrimary)
 			Expect(err).To(MatchError(model.ErrNotFound))
+		})
+
+		It("reads embedded art live while a found row points at a file that is gone", func() {
+			conf.Update(func(c *conf.Options) { c.EnableMediaFileCoverArt = true })
+			persistencetest.PutMediaFiles(ctx, ds, model.MediaFile{
+				ID: "mfmv", AlbumID: "almv", HasCoverArt: true, Path: fixtureAlbumDir + "/test.mp3",
+			})
+			hash := seedFoundStore("mf", "mfmv", coverBytes)
+			Expect(artRepo.PutItemArtwork(ctx, &model.ItemArtwork{
+				ItemKind: "mf", ItemID: "mfmv", Hash: hash, Source: "embedded",
+				SourcePath: filepath.Join(GinkgoT().TempDir(), "renamed-away.mp3"), RefMtime: 1,
+			})).To(Succeed())
+
+			img, err := svc.Get(ctx, tests.MustParseArtworkID("mf-mfmv"), 100, false)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(img.Placeholder).To(BeFalse())
+			cfg, _, err := image.DecodeConfig(bytes.NewReader(readAll(img)))
+			Expect(err).ToNot(HaveOccurred())
+			Expect(cfg.Width).To(Equal(100))
+			Expect(queued(ctx, ds, "mf", "mfmv")).ToNot(BeNil(), "the stale row is still re-resolved")
 		})
 
 		It("delegates a multi-disc track to its disc art, not straight to the album", func() {

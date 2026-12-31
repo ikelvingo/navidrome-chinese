@@ -12,11 +12,15 @@ var ParseLanguages = parseLanguages
 
 var ValidateURL = validateURL
 
+var ValidateClientIPHeader = (*Options).validateClientIPHeader
+
 var NormalizeSearchBackend = normalizeSearchBackend
 
 var ToPascalCase = toPascalCase
 
 var ValidateByteSize = validateByteSize
+
+var ValidatePlaylistsPath = (*Options).validatePlaylistsPath
 
 func SetRuntimeInfoForTest(goos string, euid int) func() {
 	oldGOOS := currentGOOS

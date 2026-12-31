@@ -444,7 +444,7 @@ func seedSharedCanonical(name string, aliasMap map[string]TypeAlias) (string, bo
 
 // nestedSharedCanonical maps a type token found inside a shared struct's own
 // fields to a canonical shared type. Within the shared package, types reference
-// each other by bare name (e.g. Track.Artists is []ArtistRef), so any bare name
+// each other by bare name (e.g. Track.Participants is []ArtistRef), so any bare name
 // present in the shared registry counts.
 func nestedSharedCanonical(name string, shared map[string]StructDef) (string, bool) {
 	if rest, ok := strings.CutPrefix(name, sharedTypesPrefix); ok {
@@ -490,7 +490,7 @@ func parseExport(name string, funcType *ast.FuncType, annotation map[string]stri
 		Doc:        doc,
 	}
 
-	// Capability exports have exactly one input parameter (the struct type)
+	// Capability exports have at most one input parameter (the struct type)
 	if funcType.Params != nil && len(funcType.Params.List) == 1 {
 		field := funcType.Params.List[0]
 		typeName := typeToString(field.Type)
@@ -501,7 +501,7 @@ func parseExport(name string, funcType *ast.FuncType, annotation map[string]stri
 		export.Input = NewParam(paramName, typeName)
 	}
 
-	// Capability exports return (OutputType, error)
+	// Capability exports return (OutputType, error) or only error
 	if funcType.Results != nil {
 		for _, field := range funcType.Results.List {
 			typeName := typeToString(field.Type)
@@ -958,9 +958,9 @@ func parseStructField(field *ast.Field) []FieldDef {
 // parseJSONTag extracts the json field name and omitempty flag from a struct tag.
 func parseJSONTag(tag string) (name string, omitEmpty bool) {
 	// Find json:"..." in the tag
-	for _, part := range strings.Split(tag, " ") {
-		if strings.HasPrefix(part, `json:"`) {
-			value := strings.TrimPrefix(part, `json:"`)
+	for part := range strings.SplitSeq(tag, " ") {
+		if after, ok := strings.CutPrefix(part, `json:"`); ok {
+			value := after
 			value = strings.TrimSuffix(value, `"`)
 			parts := strings.Split(value, ",")
 			if len(parts) > 0 && parts[0] != "-" {
@@ -1038,8 +1038,8 @@ func getDocComment(genDecl *ast.GenDecl, typeSpec *ast.TypeSpec) (docText, rawTe
 	return docGroup.Text(), commentGroupRaw(docGroup)
 }
 
-// commentGroupRaw returns all comment text including pragma-style comments (//nd:...).
-// Go's ast.CommentGroup.Text() strips comments without a space after //, so we need this.
+// commentGroupRaw returns all comment text, including directives such as //nd:...,
+// which ast.CommentGroup.Text() drops.
 func commentGroupRaw(cg *ast.CommentGroup) string {
 	if cg == nil {
 		return ""
@@ -1061,7 +1061,7 @@ func getMethodDocComment(field *ast.Field) (docText, rawText string) {
 
 // parseHostServiceAnnotation extracts //nd:hostservice annotation parameters.
 func parseHostServiceAnnotation(doc string) map[string]string {
-	for _, line := range strings.Split(doc, "\n") {
+	for line := range strings.SplitSeq(doc, "\n") {
 		line = strings.TrimSpace(line)
 		match := hostServicePattern.FindStringSubmatch(line)
 		if match != nil {
@@ -1073,7 +1073,7 @@ func parseHostServiceAnnotation(doc string) map[string]string {
 
 // parseHostFuncAnnotation extracts //nd:hostfunc annotation parameters.
 func parseHostFuncAnnotation(doc string) map[string]string {
-	for _, line := range strings.Split(doc, "\n") {
+	for line := range strings.SplitSeq(doc, "\n") {
 		line = strings.TrimSpace(line)
 		match := hostFuncPattern.FindStringSubmatch(line)
 		if match != nil {
@@ -1089,7 +1089,7 @@ func parseHostFuncAnnotation(doc string) map[string]string {
 
 // parseCapabilityAnnotation extracts //nd:capability annotation parameters.
 func parseCapabilityAnnotation(doc string) map[string]string {
-	for _, line := range strings.Split(doc, "\n") {
+	for line := range strings.SplitSeq(doc, "\n") {
 		line = strings.TrimSpace(line)
 		match := capabilityPattern.FindStringSubmatch(line)
 		if match != nil {
@@ -1101,7 +1101,7 @@ func parseCapabilityAnnotation(doc string) map[string]string {
 
 // parseExportAnnotation extracts //nd:export annotation parameters.
 func parseExportAnnotation(doc string) map[string]string {
-	for _, line := range strings.Split(doc, "\n") {
+	for line := range strings.SplitSeq(doc, "\n") {
 		line = strings.TrimSpace(line)
 		match := exportPattern.FindStringSubmatch(line)
 		if match != nil {
@@ -1157,7 +1157,6 @@ func parseMethod(name string, funcType *ast.FuncType, annotation map[string]stri
 
 			// Handle anonymous returns
 			if len(field.Names) == 0 {
-				// Generate a name based on position
 				m.Returns = append(m.Returns, NewParam("result", typeName))
 			} else {
 				for _, name := range field.Names {
@@ -1215,7 +1214,7 @@ func typeToString(expr ast.Expr) string {
 // cleanDoc removes annotation lines from documentation.
 func cleanDoc(doc string) string {
 	var lines []string
-	for _, line := range strings.Split(doc, "\n") {
+	for line := range strings.SplitSeq(doc, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "//nd:") {
 			continue

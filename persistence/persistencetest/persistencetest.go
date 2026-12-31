@@ -13,6 +13,7 @@ import (
 	"github.com/navidrome/navidrome/conf"
 	"github.com/navidrome/navidrome/consts"
 	"github.com/navidrome/navidrome/db"
+	"github.com/navidrome/navidrome/db/sqlb"
 	"github.com/navidrome/navidrome/persistence"
 	"github.com/navidrome/navidrome/utils/singleton"
 	"github.com/onsi/ginkgo/v2"
@@ -84,8 +85,8 @@ func Snapshot(ctx context.Context, path string) error {
 
 // RestoreFrom replaces every table's rows with those in the SQLite file at path.
 func RestoreFrom(ctx context.Context, path string) error {
-	// ATTACH and PRAGMA foreign_keys are per connection and refused inside a transaction, so they
-	// run on one pinned connection, before it.
+	// ATTACH and PRAGMA foreign_keys are per connection, so they run on one pinned connection. The PRAGMA
+	// has no effect inside a transaction, so it runs before it.
 	conn, err := db.Db().Conn(ctx)
 	if err != nil {
 		return err
@@ -114,13 +115,16 @@ func RestoreFrom(ctx context.Context, path string) error {
 			_, _ = conn.ExecContext(ctx, "ROLLBACK")
 		}
 	}()
-	for _, table := range names {
-		// Table names come from sqlite_master, not user input.
-		for _, query := range []string{
+	for _, name := range names {
+		table, err := sqlb.Ident(name)
+		if err != nil {
+			return err
+		}
+		for _, query := range []sqlb.SQL{
 			`DELETE FROM main."` + table + `"`,
 			`INSERT INTO main."` + table + `" SELECT * FROM snapshot."` + table + `"`,
 		} {
-			if _, err := conn.ExecContext(ctx, query); err != nil {
+			if _, err := conn.ExecContext(ctx, string(query)); err != nil {
 				return fmt.Errorf("%s: %w", query, err)
 			}
 		}

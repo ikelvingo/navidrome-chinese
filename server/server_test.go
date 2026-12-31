@@ -149,7 +149,7 @@ var _ = Describe("TLS support", func() {
 		When("server is started with valid TLS certificates", func() {
 			It("accepts HTTPS connections", func() {
 
-				server := New(persistence.New(db.Db()), nil, nil)
+				server := New(persistence.New(db.Db()), nil, nil, nil)
 
 				// Load the test certificate to create a trusted CA pool
 				certFile := filepath.Join(testDataDir, "test_cert.pem")
@@ -202,8 +202,8 @@ var _ = Describe("TLS support", func() {
 
 				// Wait for server to stop (with timeout)
 				select {
-				case <-errChan:
-					// Server stopped
+				case err := <-errChan:
+					Expect(err).ToNot(HaveOccurred())
 				case <-time.After(2 * time.Second):
 					Fail("Server did not stop in time")
 				}
